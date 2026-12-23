@@ -91,8 +91,11 @@ class QrCodeExporter : QrExporter {
         return try {
             val pageInfo = PdfDocument.PageInfo.Builder(PDF_PAGE_WIDTH, PDF_PAGE_HEIGHT, 1).create()
             val page = document.startPage(pageInfo)
-            drawPdfPoster(page.canvas, secret)
-            document.finishPage(page)
+            try {
+                drawPdfPoster(page.canvas, secret)
+            } finally {
+                document.finishPage(page)
+            }
 
             val fileName = buildFileName(secret, "pdf")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -473,7 +476,10 @@ class QrCodeExporter : QrExporter {
             } ?: throw IllegalStateException("Could not open output stream for PNG export")
 
             val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-            resolver.update(uri, done, null, null)
+            val updated = resolver.update(uri, done, null, null)
+            if (updated <= 0) {
+                throw IllegalStateException("Failed to publish PNG in MediaStore")
+            }
             return ExportResult.Success(
                 uriString = uri.toString(),
                 displayPath = "$relativePath/$fileName",
@@ -520,7 +526,10 @@ class QrCodeExporter : QrExporter {
             } ?: throw IllegalStateException("Could not open output stream for PDF export")
 
             val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-            resolver.update(uri, done, null, null)
+            val updated = resolver.update(uri, done, null, null)
+            if (updated <= 0) {
+                throw IllegalStateException("Failed to publish PDF in MediaStore")
+            }
             return ExportResult.Success(
                 uriString = uri.toString(),
                 displayPath = "$relativePath/$fileName",
@@ -584,7 +593,7 @@ class QrCodeExporter : QrExporter {
         private const val MIME_PNG = "image/png"
         private const val MIME_PDF = "application/pdf"
 
-        const val QR_MARGIN_MODULES = 2
+        const val QR_MARGIN_MODULES = 4
         private const val MIN_QR_SIZE_PX = 64
 
         private const val PNG_CARD_WIDTH = 1200

@@ -1,7 +1,11 @@
 package com.qrwake.app.ui.qr
 
 import android.graphics.Bitmap
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -84,6 +88,16 @@ fun OneTimeQrRevealDialog(
             dismissOnClickOutside = false
         )
     ) {
+        // Prevent Android Recent Apps / system thumbnails from caching the one-time QR secret.
+        val dialogView = LocalView.current
+        DisposableEffect(dialogView) {
+            val window = (dialogView.parent as? DialogWindowProvider)?.window
+            window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            onDispose {
+                window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background

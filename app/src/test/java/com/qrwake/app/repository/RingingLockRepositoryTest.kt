@@ -495,4 +495,55 @@ class RingingLockRepositoryTest {
         assertTrue(f.alarmDao.getById(aliceAlarm.id)!!.enabled)
         assertTrue(f.repo.getEnabledAlarmsForBoot().any { it.id == aliceAlarm.id })
     }
+
+    @Test
+    fun secondAlarmCannotDisplaceActiveRingingOwner_andEmergencyChallengeIsRingBound() = runTest {
+        var now = 1_000L
+        val userDao = FakeUserDao()
+        val alarmDao = FakeAlarmDao()
+        val lockDao = FakeRingingLockDao()
+        val sessionDao = FakeSessionDao()
+        val repo = QrWakeRepository(userDao, alarmDao, lockDao, sessionDao, clock = { now })
+
+        val alice = repo.registerAccount("Alice", "alice-pass").getOrThrow()
+        val aliceAlarm = repo.createAlarm("Alice Wake", 6, 0, 0).getOrThrow()
+        val aliceQr = repo.generateNewOneTimeQrForActiveUser().getOrThrow()
+        repo.logout().getOrThrow()
+
+        val bob = repo.registerAccount("Bob", "bob-pass").getOrThrow()
+        val bobAlarm = repo.createAlarm("Bob Wake", 6, 1, 0).getOrThrow()
+        val bobQr = repo.generateNewOneTimeQrForActiveUser().getOrThrow()
+
+        // Alice's alarm starts ringing at t=1000.
+        val firstLock = repo.enterRingingLock(aliceAlarm.id, alice.id, aliceAlarm.label)
+        assertEquals(alice.id, firstLock.userId)
+        assertEquals(1_000L, firstLock.triggeredAt)
+
+        // Bob's alarm firing while Alice's alarm is active MUST NOT displace Alice's lock!
+        now = 2_000L
+        val keptLock = repo.enterRingingLock(bobAlarm.id, bob.id, bobAlarm.label)
+        assertEquals(alice.id, keptLock.userId)
+        assertEquals(aliceAlarm.id, keptLock.alarmId)
+        assertEquals(1_000L, keptLock.triggeredAt)
+
+        // Bob's QR still cannot silence Alice's lock.
+        assertTrue(repo.clearRingingLockByQr(bobQr.payload) is QrVerificationResult.WrongAccount)
+
+        // Passing passwordVerified=true WITHOUT verifying Alice's password for THIS ring must fail!
+        assertTrue(repo.clearRingingLockByEmergencyShmup(passwordVerified = true).isFailure)
+        assertTrue(repo.getRingingLock().isRinging)
+
+        // Verifying Alice's password binds the emergency challenge to this ring and allows shmup unlock.
+        assertTrue(repo.verifyEmergencyPasswordForRingingAlarm("alice-pass"))
+        assertTrue(repo.clearRingingLockByEmergencyShmup(passwordVerified = true).isSuccess)
+        assertFalse(repo.getRingingLock().isRinging)
+
+        // Next ring (now Bob's turn at t=3000) cannot reuse Alice's previous emergency verification!
+        now = 3_000L
+        repo.enterRingingLock(bobAlarm.id, bob.id, bobAlarm.label)
+        assertTrue(repo.clearRingingLockByEmergencyShmup(passwordVerified = true).isFailure)
+        assertTrue(repo.clearRingingLockByQr(aliceQr.payload) is QrVerificationResult.WrongAccount)
+        assertEquals(QrVerificationResult.Valid, repo.clearRingingLockByQr(bobQr.payload))
+        assertFalse(repo.getRingingLock().isRinging)
+    }
 }

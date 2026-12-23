@@ -176,13 +176,21 @@ class AlarmRingingActivity : ComponentActivity() {
                     }
                 },
                 onVerifyEmergencyPassword = { password ->
+                    val capturedTriggeredAt = currentLock?.triggeredAt
+                    val capturedUserId = currentLock?.userId
                     val ok = withContext(Dispatchers.IO) {
                         repo.verifyEmergencyPasswordForRingingAlarm(password)
                     }
-                    if (ok) {
+                    // Guard against delayed results crossing into a newer alarm ring.
+                    val stillSameRing = currentLock?.isRinging == true &&
+                        currentLock.triggeredAt == capturedTriggeredAt &&
+                        currentLock.userId == capturedUserId
+                    if (ok && stillSameRing) {
                         emergencyPasswordVerified = true
+                        true
+                    } else {
+                        false
                     }
-                    ok
                 },
                 onLaunchEmergencyShmup = {
                     if (emergencyPasswordVerified) {

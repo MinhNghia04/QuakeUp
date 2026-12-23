@@ -108,6 +108,7 @@ class ShmupEngineTest {
     @Test
     fun timelineSpawnsScoutsThenHeaviesThenBossWarningAndBossFight() {
         val engine = ShmupEngine()
+        engine.setTouchHeld(true)
         engine.setPlayerTarget(0.5f, 0.82f)
 
         var sawScout = false
@@ -211,8 +212,9 @@ class ShmupEngineTest {
     @Test
     fun idleCenterPlayerBeatsBossAroundSixtySecondsThroughCelebrationToVictory() {
         val engine = ShmupEngine()
-        // A groggy player who keeps their finger near the middle: the game is tuned
-        // so auto-fire + fixed power-up drops win without frame-perfect dodging.
+        // A groggy player holding their finger near the middle: the game is tuned
+        // so auto-fire + fixed power-up drops win easily without frame-perfect dodging.
+        engine.setTouchHeld(true)
         var bossFightStart = -1f
         var bossKilledAt = -1f
         var celebrationObserved = false
@@ -274,8 +276,20 @@ class ShmupEngineTest {
     }
 
     @Test
+    fun completelyIdleAsleepPlayerCannotWinWithoutTouchingScreen() {
+        val engine = ShmupEngine()
+        assertTrue("weapons should start paused until touch", engine.isWeaponsPausedForIdle)
+
+        // Advance 70 seconds with zero touch input.
+        repeat(60 * 70) { engine.step(frame) }
+        assertEquals("asleep player must fire zero volleys", 0, engine.volleysFired)
+        assertNotEquals("asleep player must never reach VICTORY", ShmupPhase.VICTORY, engine.phase)
+    }
+
+    @Test
     fun victoryCelebrationLastsAboutOnePointTwoSecondsBeforeVictory() {
         val engine = ShmupEngine()
+        engine.setTouchHeld(true)
         engine.setPlayerTarget(0.5f, 0.82f)
 
         // Run until the boss dies, then sample phases closely around the celebration.
@@ -304,6 +318,7 @@ class ShmupEngineTest {
     @Test
     fun overdriveBoostsDamageAfterSixtySecondsSoRunsCannotStall() {
         val engine = ShmupEngine()
+        engine.setTouchHeld(true)
         var guard = 0
         while (engine.phase != ShmupPhase.BOSS_FIGHT && guard < 60 * 45) {
             engine.step(frame)

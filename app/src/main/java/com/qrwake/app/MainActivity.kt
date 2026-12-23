@@ -26,8 +26,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Alarm
-import androidx.compose.material.icons.filled.Logout
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Shield
@@ -73,6 +73,7 @@ import com.qrwake.app.ui.theme.ElectricCyan
 import com.qrwake.app.ui.theme.Emerald
 import com.qrwake.app.ui.theme.QRWakeTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -91,6 +92,9 @@ class MainActivity : ComponentActivity() {
     private var pendingQrBitmapState by mutableStateOf<Bitmap?>(null)
     private var exportStatusMessageState by mutableStateOf<String?>(null)
     private var lastExportResultState by mutableStateOf<ExportResult.Success?>(null)
+    private var qrSessionEpoch: Long = 0L
+    private var qrGenerationJob: Job? = null
+    private var qrExportJob: Job? = null
     private var isLaunchingShareSheet: Boolean = false
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -119,13 +123,21 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         isLaunchingShareSheet = false
-        canScheduleExactState = app.alarmScheduler.canScheduleExactAlarms()
+        val previouslyExact = canScheduleExactState
+        val nowExact = app.alarmScheduler.canScheduleExactAlarms()
+        canScheduleExactState = nowExact
         // Enforce hard ringing lock immediately whenever the user re-enters the app.
         lifecycleScope.launch {
             val lock = withContext(Dispatchers.IO) { app.repository.getRingingLock() }
             if (lock.isRinging) {
                 wipePendingSecret()
                 ensureRingingServiceAndRedirect(lock)
+                return@launch
+            }
+            // If exact alarm permission was just granted, upgrade all enabled alarms to setAlarmClock.
+            if (!previouslyExact && nowExact) {
+                val enabledAlarms = withContext(Dispatchers.IO) { app.repository.getEnabledAlarmsForBoot() }
+                app.alarmScheduler.rescheduleAll(enabledAlarms)
             }
         }
     }
@@ -172,14 +184,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun wipePendingSecret() {
-        val oldBitmap = pendingQrBitmapState
+        qrSessionEpoch++
+        qrGenerationJob?.cancel()
+        qrGenerationJob = null
+        qrExportJob?.cancel()
+        qrExportJob = null
+        // Detach references cleanly so Compose never draws a prematurely recycled bitmap.
         pendingOneTimeSecretState = null
         pendingQrBitmapState = null
         lastExportResultState = null
         exportStatusMessageState = null
-        if (oldBitmap != null && !oldBitmap.isRecycled) {
-            oldBitmap.recycle()
-        }
     }
 
     private fun ensureRingingServiceAndRedirect(lock: RingingLockState) {
@@ -350,7 +364,9 @@ class MainActivity : ComponentActivity() {
                                         repo.createAlarm(label, hour, minute, repeatMask, enabled = true)
                                     }
                                     res.onSuccess { created ->
-                                        scheduler.schedule(created)
+                                        if (!scheduler.schedule(created)) {
+                                            snackbarHostState.showSnackbar("Alarm saved, but OS scheduling failed — check exact alarm permission.")
+                                        }
                                     }.onFailure { err ->
                                         snackbarHostState.showSnackbar(err.message ?: "Could not create alarm")
                                     }
@@ -363,7 +379,9 @@ class MainActivity : ComponentActivity() {
                                     }
                                     res.onSuccess { saved ->
                                         scheduler.cancel(saved.id)
-                                        if (saved.enabled) scheduler.schedule(saved)
+                                        if (saved.enabled && !scheduler.schedule(saved)) {
+                                            snackbarHostState.showSnackbar("Alarm updated, but OS scheduling failed — check exact alarm permission.")
+                                        }
                                     }.onFailure { err ->
                                         snackbarHostState.showSnackbar(err.message ?: "Could not update alarm")
                                     }
@@ -375,7 +393,13 @@ class MainActivity : ComponentActivity() {
                                         repo.setAlarmEnabled(alarmId, enabled)
                                     }
                                     res.onSuccess { saved ->
-                                        if (saved.enabled) scheduler.schedule(saved) else scheduler.cancel(saved.id)
+                                        if (saved.enabled) {
+                                            if (!scheduler.schedule(saved)) {
+                                                snackbarHostState.showSnackbar("Alarm enabled, but OS scheduling failed — check exact alarm permission.")
+                                            }
+                                        } else {
+                                            scheduler.cancel(saved.id)
+                                        }
                                     }.onFailure { err ->
                                         snackbarHostState.showSnackbar(err.message ?: "Could not toggle alarm")
                                     }
@@ -426,7 +450,10 @@ class MainActivity : ComponentActivity() {
                             exportStatusMessage = exportStatusMessageState,
                             lastExportResult = lastExportResultState,
                             onGenerateNewQr = {
-                                scope.launch {
+                                wipePendingSecret()
+                                val capturedEpoch = qrSessionEpoch
+                                val expectedUserId = currentUser.id
+                                qrGenerationJob = scope.launch {
                                     val res = withContext(Dispatchers.IO) {
                                         repo.generateNewOneTimeQrForActiveUser()
                                     }
@@ -434,19 +461,34 @@ class MainActivity : ComponentActivity() {
                                         val bmp = withContext(Dispatchers.Default) {
                                             exporter.generateQrBitmap(secret.payload, 900)
                                         }
-                                        wipePendingSecret()
-                                        pendingOneTimeSecretState = secret
-                                        pendingQrBitmapState = bmp
+                                        // Only reveal if session epoch, tab, user, and non-ringing state all still match.
+                                        val lockNow = withContext(Dispatchers.IO) { repo.getRingingLock() }
+                                        if (
+                                            qrSessionEpoch == capturedEpoch &&
+                                            selectedTab == MainTab.QR_KEY &&
+                                            secret.userId == expectedUserId &&
+                                            !lockNow.isRinging
+                                        ) {
+                                            pendingOneTimeSecretState = secret
+                                            pendingQrBitmapState = bmp
+                                        }
                                     }.onFailure { err ->
-                                        exportStatusMessageState = err.message ?: "Failed to generate QR key"
+                                        if (qrSessionEpoch == capturedEpoch) {
+                                            exportStatusMessageState = err.message ?: "Failed to generate QR key"
+                                        }
                                     }
                                 }
                             },
                             onExportPng = { secret ->
-                                scope.launch {
+                                val capturedEpoch = qrSessionEpoch
+                                qrExportJob?.cancel()
+                                qrExportJob = scope.launch {
                                     exportStatusMessageState = "Saving PNG..."
                                     val result = withContext(Dispatchers.IO) {
                                         exporter.exportPng(this@MainActivity, secret)
+                                    }
+                                    if (qrSessionEpoch != capturedEpoch || pendingOneTimeSecretState?.keyVersion != secret.keyVersion) {
+                                        return@launch
                                     }
                                     when (result) {
                                         is ExportResult.Success -> {
@@ -460,10 +502,15 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onExportPdf = { secret ->
-                                scope.launch {
+                                val capturedEpoch = qrSessionEpoch
+                                qrExportJob?.cancel()
+                                qrExportJob = scope.launch {
                                     exportStatusMessageState = "Saving printable PDF poster..."
                                     val result = withContext(Dispatchers.IO) {
                                         exporter.exportPdf(this@MainActivity, secret)
+                                    }
+                                    if (qrSessionEpoch != capturedEpoch || pendingOneTimeSecretState?.keyVersion != secret.keyVersion) {
+                                        return@launch
                                     }
                                     when (result) {
                                         is ExportResult.Success -> {
@@ -654,7 +701,7 @@ private fun AccountProfileScreen(
                 colors = ButtonDefaults.buttonColors(containerColor = CoralOrange)
             ) {
                 Icon(
-                    imageVector = Icons.Filled.Logout,
+                    imageVector = Icons.AutoMirrored.Filled.Logout,
                     contentDescription = null,
                     modifier = Modifier.size(20.dp)
                 )

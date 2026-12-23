@@ -23,6 +23,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.Locale
 import java.util.UUID
 
@@ -45,6 +47,11 @@ class QrWakeRepository(
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val idGenerator: () -> String = { UUID.randomUUID().toString() }
 ) : AppRepository {
+
+    // Serializes check-then-write mutations, QR key version increments, and ringing-lock transitions.
+    private val stateMutex = Mutex()
+    private var verifiedEmergencyLockTimestamp: Long? = null
+    private var verifiedEmergencyLockUserId: String? = null
 
     // ---------------------------------------------------------------------------------------------
     // Observers / getters
@@ -105,78 +112,80 @@ class QrWakeRepository(
     // Account management
     // ---------------------------------------------------------------------------------------------
 
-    override suspend fun registerAccount(username: String, password: String): Result<UserAccount> {
-        if (isRinging()) return Result.failure(RingingLockedException())
+    override suspend fun registerAccount(username: String, password: String): Result<UserAccount> =
+        stateMutex.withLock {
+            if (isRinging()) return@withLock Result.failure(RingingLockedException())
 
-        val trimmedUsername = username.trim()
-        if (trimmedUsername.isBlank()) {
-            return Result.failure(IllegalArgumentException("Username must not be blank"))
-        }
-        if (password.length < MIN_PASSWORD_LENGTH) {
-            return Result.failure(
-                IllegalArgumentException("Password must be at least $MIN_PASSWORD_LENGTH characters")
-            )
-        }
-
-        val normalized = normalizeUsername(trimmedUsername)
-        return try {
-            if (userDao.getByNormalizedUsername(normalized) != null) {
-                return Result.failure(IllegalArgumentException("Username is already taken"))
+            val trimmedUsername = username.trim()
+            if (trimmedUsername.isBlank()) {
+                return@withLock Result.failure(IllegalArgumentException("Username must not be blank"))
+            }
+            if (password.length < MIN_PASSWORD_LENGTH) {
+                return@withLock Result.failure(
+                    IllegalArgumentException("Password must be at least $MIN_PASSWORD_LENGTH characters")
+                )
             }
 
-            val (saltBase64, hashBase64) = PasswordHasher.hashPassword(password)
-            val now = clock()
-            val user = UserEntity(
-                id = idGenerator(),
-                username = trimmedUsername,
-                usernameNormalized = normalized,
-                passwordSalt = saltBase64,
-                passwordHash = hashBase64,
-                activeQrSalt = null,
-                activeQrHash = null,
-                qrKeyVersion = 0,
-                qrCreatedAt = null,
-                createdAt = now
-            )
-            userDao.insert(user)
-            sessionDao.upsert(SessionEntity(singletonId = SINGLETON_ID, activeUserId = user.id))
-            Result.success(user.toDomain())
-        } catch (e: CancellationException) {
-            throw e
-        } catch (t: Throwable) {
-            Result.failure(t)
-        }
-    }
+            val normalized = normalizeUsername(trimmedUsername)
+            try {
+                if (userDao.getByNormalizedUsername(normalized) != null) {
+                    return@withLock Result.failure(IllegalArgumentException("Username is already taken"))
+                }
 
-    override suspend fun loginAccount(username: String, password: String): Result<UserAccount> {
-        if (isRinging()) return Result.failure(RingingLockedException())
-
-        val normalized = normalizeUsername(username)
-        if (normalized.isBlank()) {
-            return Result.failure(IllegalArgumentException("Invalid username or password"))
+                val (saltBase64, hashBase64) = PasswordHasher.hashPassword(password)
+                val now = clock()
+                val user = UserEntity(
+                    id = idGenerator(),
+                    username = trimmedUsername,
+                    usernameNormalized = normalized,
+                    passwordSalt = saltBase64,
+                    passwordHash = hashBase64,
+                    activeQrSalt = null,
+                    activeQrHash = null,
+                    qrKeyVersion = 0,
+                    qrCreatedAt = null,
+                    createdAt = now
+                )
+                userDao.insert(user)
+                sessionDao.upsert(SessionEntity(singletonId = SINGLETON_ID, activeUserId = user.id))
+                Result.success(user.toDomain())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
         }
 
-        return try {
-            val user = userDao.getByNormalizedUsername(normalized)
-                ?: return Result.failure(IllegalArgumentException("Invalid username or password"))
+    override suspend fun loginAccount(username: String, password: String): Result<UserAccount> =
+        stateMutex.withLock {
+            if (isRinging()) return@withLock Result.failure(RingingLockedException())
 
-            if (!PasswordHasher.verifyPassword(password, user.passwordSalt, user.passwordHash)) {
-                return Result.failure(IllegalArgumentException("Invalid username or password"))
+            val normalized = normalizeUsername(username)
+            if (normalized.isBlank()) {
+                return@withLock Result.failure(IllegalArgumentException("Invalid username or password"))
             }
 
-            sessionDao.upsert(SessionEntity(singletonId = SINGLETON_ID, activeUserId = user.id))
-            Result.success(user.toDomain())
-        } catch (e: CancellationException) {
-            throw e
-        } catch (t: Throwable) {
-            Result.failure(t)
+            try {
+                val user = userDao.getByNormalizedUsername(normalized)
+                    ?: return@withLock Result.failure(IllegalArgumentException("Invalid username or password"))
+
+                if (!PasswordHasher.verifyPassword(password, user.passwordSalt, user.passwordHash)) {
+                    return@withLock Result.failure(IllegalArgumentException("Invalid username or password"))
+                }
+
+                sessionDao.upsert(SessionEntity(singletonId = SINGLETON_ID, activeUserId = user.id))
+                Result.success(user.toDomain())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
         }
-    }
 
-    override suspend fun logout(): Result<Unit> {
-        if (isRinging()) return Result.failure(RingingLockedException())
+    override suspend fun logout(): Result<Unit> = stateMutex.withLock {
+        if (isRinging()) return@withLock Result.failure(RingingLockedException())
 
-        return try {
+        try {
             sessionDao.upsert(SessionEntity(singletonId = SINGLETON_ID, activeUserId = null))
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -196,23 +205,23 @@ class QrWakeRepository(
         minute: Int,
         repeatDaysMask: Int,
         enabled: Boolean
-    ): Result<AlarmItem> {
-        if (isRinging()) return Result.failure(RingingLockedException())
+    ): Result<AlarmItem> = stateMutex.withLock {
+        if (isRinging()) return@withLock Result.failure(RingingLockedException())
 
         if (hour !in 0..23) {
-            return Result.failure(IllegalArgumentException("Hour must be between 0 and 23"))
+            return@withLock Result.failure(IllegalArgumentException("Hour must be between 0 and 23"))
         }
         if (minute !in 0..59) {
-            return Result.failure(IllegalArgumentException("Minute must be between 0 and 59"))
+            return@withLock Result.failure(IllegalArgumentException("Minute must be between 0 and 59"))
         }
         if (repeatDaysMask and REPEAT_MASK.inv() != 0) {
-            return Result.failure(IllegalArgumentException("Invalid repeat days mask"))
+            return@withLock Result.failure(IllegalArgumentException("Invalid repeat days mask"))
         }
 
         val activeUser = getActiveUserEntity()
-            ?: return Result.failure(IllegalStateException("No active account is signed in"))
+            ?: return@withLock Result.failure(IllegalStateException("No active account is signed in"))
 
-        return try {
+        try {
             val now = clock()
             val entity = AlarmEntity(
                 id = 0L,
@@ -234,30 +243,30 @@ class QrWakeRepository(
         }
     }
 
-    override suspend fun updateAlarm(alarm: AlarmItem): Result<AlarmItem> {
-        if (isRinging()) return Result.failure(RingingLockedException())
+    override suspend fun updateAlarm(alarm: AlarmItem): Result<AlarmItem> = stateMutex.withLock {
+        if (isRinging()) return@withLock Result.failure(RingingLockedException())
 
         if (alarm.hour !in 0..23) {
-            return Result.failure(IllegalArgumentException("Hour must be between 0 and 23"))
+            return@withLock Result.failure(IllegalArgumentException("Hour must be between 0 and 23"))
         }
         if (alarm.minute !in 0..59) {
-            return Result.failure(IllegalArgumentException("Minute must be between 0 and 59"))
+            return@withLock Result.failure(IllegalArgumentException("Minute must be between 0 and 59"))
         }
         if (alarm.repeatDaysMask and REPEAT_MASK.inv() != 0) {
-            return Result.failure(IllegalArgumentException("Invalid repeat days mask"))
+            return@withLock Result.failure(IllegalArgumentException("Invalid repeat days mask"))
         }
 
         val activeUser = getActiveUserEntity()
-            ?: return Result.failure(IllegalStateException("No active account is signed in"))
+            ?: return@withLock Result.failure(IllegalStateException("No active account is signed in"))
         if (alarm.userId != activeUser.id) {
-            return Result.failure(IllegalArgumentException("Alarm does not belong to the active account"))
+            return@withLock Result.failure(IllegalArgumentException("Alarm does not belong to the active account"))
         }
 
-        return try {
+        try {
             val existing = alarmDao.getById(alarm.id)
-                ?: return Result.failure(IllegalArgumentException("Alarm not found"))
+                ?: return@withLock Result.failure(IllegalArgumentException("Alarm not found"))
             if (existing.userId != activeUser.id) {
-                return Result.failure(IllegalArgumentException("Alarm does not belong to the active account"))
+                return@withLock Result.failure(IllegalArgumentException("Alarm does not belong to the active account"))
             }
 
             val updated = existing.copy(
@@ -277,40 +286,41 @@ class QrWakeRepository(
         }
     }
 
-    override suspend fun setAlarmEnabled(alarmId: Long, enabled: Boolean): Result<AlarmItem> {
-        if (isRinging()) return Result.failure(RingingLockedException())
+    override suspend fun setAlarmEnabled(alarmId: Long, enabled: Boolean): Result<AlarmItem> =
+        stateMutex.withLock {
+            if (isRinging()) return@withLock Result.failure(RingingLockedException())
 
-        val activeUser = getActiveUserEntity()
-            ?: return Result.failure(IllegalStateException("No active account is signed in"))
+            val activeUser = getActiveUserEntity()
+                ?: return@withLock Result.failure(IllegalStateException("No active account is signed in"))
 
-        return try {
-            val existing = alarmDao.getById(alarmId)
-                ?: return Result.failure(IllegalArgumentException("Alarm not found"))
-            if (existing.userId != activeUser.id) {
-                return Result.failure(IllegalArgumentException("Alarm does not belong to the active account"))
+            try {
+                val existing = alarmDao.getById(alarmId)
+                    ?: return@withLock Result.failure(IllegalArgumentException("Alarm not found"))
+                if (existing.userId != activeUser.id) {
+                    return@withLock Result.failure(IllegalArgumentException("Alarm does not belong to the active account"))
+                }
+
+                val updated = existing.copy(enabled = enabled, updatedAt = clock())
+                alarmDao.update(updated)
+                Result.success(updated.toDomain())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
             }
-
-            val updated = existing.copy(enabled = enabled, updatedAt = clock())
-            alarmDao.update(updated)
-            Result.success(updated.toDomain())
-        } catch (e: CancellationException) {
-            throw e
-        } catch (t: Throwable) {
-            Result.failure(t)
         }
-    }
 
-    override suspend fun deleteAlarm(alarmId: Long): Result<Unit> {
-        if (isRinging()) return Result.failure(RingingLockedException())
+    override suspend fun deleteAlarm(alarmId: Long): Result<Unit> = stateMutex.withLock {
+        if (isRinging()) return@withLock Result.failure(RingingLockedException())
 
         val activeUser = getActiveUserEntity()
-            ?: return Result.failure(IllegalStateException("No active account is signed in"))
+            ?: return@withLock Result.failure(IllegalStateException("No active account is signed in"))
 
-        return try {
+        try {
             val existing = alarmDao.getById(alarmId)
-                ?: return Result.failure(IllegalArgumentException("Alarm not found"))
+                ?: return@withLock Result.failure(IllegalArgumentException("Alarm not found"))
             if (existing.userId != activeUser.id) {
-                return Result.failure(IllegalArgumentException("Alarm does not belong to the active account"))
+                return@withLock Result.failure(IllegalArgumentException("Alarm does not belong to the active account"))
             }
 
             alarmDao.deleteById(alarmId)
@@ -326,41 +336,42 @@ class QrWakeRepository(
     // One-time QR key generation
     // ---------------------------------------------------------------------------------------------
 
-    override suspend fun generateNewOneTimeQrForActiveUser(): Result<OneTimeQrSecret> {
-        if (isRinging()) return Result.failure(RingingLockedException())
+    override suspend fun generateNewOneTimeQrForActiveUser(): Result<OneTimeQrSecret> =
+        stateMutex.withLock {
+            if (isRinging()) return@withLock Result.failure(RingingLockedException())
 
-        val activeUser = getActiveUserEntity()
-            ?: return Result.failure(IllegalStateException("No active account is signed in"))
+            val activeUser = getActiveUserEntity()
+                ?: return@withLock Result.failure(IllegalStateException("No active account is signed in"))
 
-        return try {
-            val newVersion = if (activeUser.qrKeyVersion < 0) 1 else activeUser.qrKeyVersion + 1
-            val material = QrSecretManager.generateKeyMaterial(activeUser.id, newVersion)
-            val now = clock()
+            try {
+                val newVersion = if (activeUser.qrKeyVersion < 0) 1 else activeUser.qrKeyVersion + 1
+                val material = QrSecretManager.generateKeyMaterial(activeUser.id, newVersion)
+                val now = clock()
 
-            // Persist ONLY salt/hash/version/timestamp. The plaintext secret stays transient.
-            val updated = activeUser.copy(
-                qrKeyVersion = newVersion,
-                activeQrSalt = material.saltBase64,
-                activeQrHash = material.hashBase64,
-                qrCreatedAt = now
-            )
-            userDao.update(updated)
-
-            Result.success(
-                OneTimeQrSecret(
-                    userId = activeUser.id,
-                    username = activeUser.username,
-                    keyVersion = newVersion,
-                    payload = material.payload,
-                    createdAt = now
+                // Persist ONLY salt/hash/version/timestamp. The plaintext secret stays transient.
+                val updated = activeUser.copy(
+                    qrKeyVersion = newVersion,
+                    activeQrSalt = material.saltBase64,
+                    activeQrHash = material.hashBase64,
+                    qrCreatedAt = now
                 )
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (t: Throwable) {
-            Result.failure(t)
+                userDao.update(updated)
+
+                Result.success(
+                    OneTimeQrSecret(
+                        userId = activeUser.id,
+                        username = activeUser.username,
+                        keyVersion = newVersion,
+                        payload = material.payload,
+                        createdAt = now
+                    )
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
         }
-    }
 
     // ---------------------------------------------------------------------------------------------
     // Ringing lock + unlock verification
@@ -370,7 +381,16 @@ class QrWakeRepository(
         alarmId: Long,
         userId: String,
         alarmLabel: String
-    ): RingingLockState {
+    ): RingingLockState = stateMutex.withLock {
+        // Never allow a second alarm or duplicate test ring to displace an active ringing lock.
+        val existing = ringingLockDao.get()
+        if (existing != null && existing.isRinging) {
+            return@withLock existing.toDomain()
+        }
+
+        verifiedEmergencyLockTimestamp = null
+        verifiedEmergencyLockUserId = null
+
         val lock = RingingLockEntity(
             singletonId = SINGLETON_ID,
             isRinging = true,
@@ -380,10 +400,77 @@ class QrWakeRepository(
             triggeredAt = clock()
         )
         ringingLockDao.upsert(lock)
-        return lock.toDomain()
+        lock.toDomain()
     }
 
-    override suspend fun verifyScannedQrForRingingAlarm(rawPayload: String): QrVerificationResult {
+    override suspend fun verifyScannedQrForRingingAlarm(rawPayload: String): QrVerificationResult =
+        stateMutex.withLock {
+            verifyScannedQrLocked(rawPayload)
+        }
+
+    override suspend fun clearRingingLockByQr(rawPayload: String): QrVerificationResult =
+        stateMutex.withLock {
+            val lock = ringingLockDao.get()
+            if (lock == null || !lock.isRinging) {
+                return@withLock QrVerificationResult.NoActiveRingingAlarm
+            }
+
+            val result = verifyScannedQrLocked(rawPayload)
+            if (result == QrVerificationResult.Valid) {
+                clearRingingLockInternal(lock)
+            }
+            result
+        }
+
+    override suspend fun verifyEmergencyPasswordForRingingAlarm(password: String): Boolean =
+        stateMutex.withLock {
+            val lock = ringingLockDao.get()
+            if (lock == null || !lock.isRinging) return@withLock false
+
+            val ownerId = lock.userId ?: return@withLock false
+            val owner = userDao.getById(ownerId) ?: return@withLock false
+            val ok = PasswordHasher.verifyPassword(password, owner.passwordSalt, owner.passwordHash)
+            if (ok) {
+                verifiedEmergencyLockTimestamp = lock.triggeredAt
+                verifiedEmergencyLockUserId = owner.id
+            }
+            ok
+        }
+
+    override suspend fun clearRingingLockByEmergencyShmup(passwordVerified: Boolean): Result<Unit> =
+        stateMutex.withLock {
+            if (!passwordVerified) {
+                return@withLock Result.failure(
+                    IllegalStateException("Emergency password must be verified before clearing the alarm")
+                )
+            }
+
+            val lock = ringingLockDao.get()
+            if (lock == null || !lock.isRinging) {
+                return@withLock Result.failure(IllegalStateException("No active ringing alarm"))
+            }
+
+            // Require a matching ring-bound password verification recorded in this repository.
+            val matchesCurrentRing = verifiedEmergencyLockUserId != null &&
+                verifiedEmergencyLockUserId == lock.userId &&
+                verifiedEmergencyLockTimestamp == lock.triggeredAt
+            if (!matchesCurrentRing) {
+                return@withLock Result.failure(
+                    IllegalStateException("Emergency verification does not match the current ringing alarm")
+                )
+            }
+
+            try {
+                clearRingingLockInternal(lock)
+                Result.success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+        }
+
+    private suspend fun verifyScannedQrLocked(rawPayload: String): QrVerificationResult {
         val lock = ringingLockDao.get()
         if (lock == null || !lock.isRinging) {
             return QrVerificationResult.NoActiveRingingAlarm
@@ -401,50 +488,6 @@ class QrWakeRepository(
         )
     }
 
-    override suspend fun clearRingingLockByQr(rawPayload: String): QrVerificationResult {
-        val lock = ringingLockDao.get()
-        if (lock == null || !lock.isRinging) {
-            return QrVerificationResult.NoActiveRingingAlarm
-        }
-
-        val result = verifyScannedQrForRingingAlarm(rawPayload)
-        if (result == QrVerificationResult.Valid) {
-            clearRingingLockInternal(lock)
-        }
-        return result
-    }
-
-    override suspend fun verifyEmergencyPasswordForRingingAlarm(password: String): Boolean {
-        val lock = ringingLockDao.get()
-        if (lock == null || !lock.isRinging) return false
-
-        val ownerId = lock.userId ?: return false
-        val owner = userDao.getById(ownerId) ?: return false
-        return PasswordHasher.verifyPassword(password, owner.passwordSalt, owner.passwordHash)
-    }
-
-    override suspend fun clearRingingLockByEmergencyShmup(passwordVerified: Boolean): Result<Unit> {
-        if (!passwordVerified) {
-            return Result.failure(
-                IllegalStateException("Emergency password must be verified before clearing the alarm")
-            )
-        }
-
-        val lock = ringingLockDao.get()
-        if (lock == null || !lock.isRinging) {
-            return Result.failure(IllegalStateException("No active ringing alarm"))
-        }
-
-        return try {
-            clearRingingLockInternal(lock)
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (t: Throwable) {
-            Result.failure(t)
-        }
-    }
-
     // ---------------------------------------------------------------------------------------------
     // Internal helpers
     // ---------------------------------------------------------------------------------------------
@@ -457,6 +500,8 @@ class QrWakeRepository(
     }
 
     private suspend fun clearRingingLockInternal(lock: RingingLockEntity) {
+        verifiedEmergencyLockTimestamp = null
+        verifiedEmergencyLockUserId = null
         ringingLockDao.upsert(RingingLockEntity(singletonId = SINGLETON_ID, isRinging = false))
 
         val alarmId = lock.alarmId ?: return

@@ -36,6 +36,8 @@ class ShmupEngine(private val seed: Long = DEFAULT_SEED) {
         const val PLAYER_FIRE_INTERVAL = 0.15f
         const val PLAYER_NOSE_OFFSET = 0.046f
         const val HEAL_AMOUNT = 2
+        /** Auto-fire stays active while holding screen or for 2.5s after last touch/drag. */
+        const val ACTIVE_TOUCH_WINDOW_SECONDS = 2.5f
 
         // Tilt animation tuning.
         private const val TILT_GAIN = 6.0f
@@ -149,9 +151,18 @@ class ShmupEngine(private val seed: Long = DEFAULT_SEED) {
     var volleysFired: Int = 0
         private set
 
+    /** True when the player hasn't touched or dragged recently so weapons pause (prevents sleeping through win). */
+    val isWeaponsPausedForIdle: Boolean
+        get() = phase in setOf(ShmupPhase.PLAYING, ShmupPhase.BOSS_FIGHT) &&
+            !isTouchHeld &&
+            touchActivityRemaining <= 0f
+
     // ---------------------------------------------------------------------
     // Internal simulation state
     // ---------------------------------------------------------------------
+
+    private var isTouchHeld = false
+    private var touchActivityRemaining = 0f
 
     private var rng = Random(seed)
     private var waveOneSpawnTimer = 0.35f
@@ -206,6 +217,8 @@ class ShmupEngine(private val seed: Long = DEFAULT_SEED) {
         playerTiltDegrees = 0f
         celebrationElapsed = 0f
         volleysFired = 0
+        isTouchHeld = false
+        touchActivityRemaining = 0f
 
         waveOneSpawnTimer = 0.35f
         waveTwoSpawnTimer = 0.25f
@@ -229,10 +242,20 @@ class ShmupEngine(private val seed: Long = DEFAULT_SEED) {
     /**
      * Moves the player's target position using normalised playfield coordinates.
      * Values are clamped to the playable area so a groggy finger can drag freely.
+     * Also refreshes the active-touch weapons window so weapons fire while playing.
      */
     fun setPlayerTarget(normX: Float, normY: Float) {
         player.x = clampPlayfieldX(normX, PLAYER_MIN_X, PLAYER_MAX_X)
         player.y = clampPlayfieldY(normY, PLAYER_MIN_Y, PLAYER_MAX_Y)
+        touchActivityRemaining = ACTIVE_TOUCH_WINDOW_SECONDS
+    }
+
+    /** Tracks whether a finger is currently resting/dragging on the playfield. */
+    fun setTouchHeld(held: Boolean) {
+        isTouchHeld = held
+        if (held) {
+            touchActivityRemaining = ACTIVE_TOUCH_WINDOW_SECONDS
+        }
     }
 
     /**
@@ -453,13 +476,24 @@ class ShmupEngine(private val seed: Long = DEFAULT_SEED) {
         // Thruster exhaust.
         particles.emitThruster(player.x, player.y + PLAYER_NOSE_OFFSET, dt)
 
-        // Automatic rapid fire every 0.15 seconds.
+        // Update active-touch window: keeps gameplay effortless while preventing completely asleep clears.
+        if (isTouchHeld) {
+            touchActivityRemaining = ACTIVE_TOUCH_WINDOW_SECONDS
+        } else if (touchActivityRemaining > 0f) {
+            touchActivityRemaining = (touchActivityRemaining - dt).coerceAtLeast(0f)
+        }
+
+        // Automatic rapid fire every 0.15 seconds while the player is actively interacting.
         player.fireCooldown -= dt
-        var guard = 0
-        while (player.fireCooldown <= 0f && guard < 2) {
-            firePlayerVolley()
-            player.fireCooldown += PLAYER_FIRE_INTERVAL
-            guard++
+        if (isTouchHeld || touchActivityRemaining > 0f) {
+            var guard = 0
+            while (player.fireCooldown <= 0f && guard < 2) {
+                firePlayerVolley()
+                player.fireCooldown += PLAYER_FIRE_INTERVAL
+                guard++
+            }
+        } else {
+            player.fireCooldown = player.fireCooldown.coerceAtLeast(0f)
         }
     }
 

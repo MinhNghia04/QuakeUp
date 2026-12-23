@@ -16,6 +16,13 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.util.Log
 import com.qrwake.app.AlarmRingingActivity
+import com.qrwake.app.QrWakeApplication
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.ceil
 
 /**
@@ -28,6 +35,7 @@ class AlarmRingingService : Service() {
     private var vibrator: Vibrator? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var isRinging: Boolean = false
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -37,18 +45,54 @@ class AlarmRingingService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        val action = intent?.action
+        when (action) {
             ACTION_STOP_RINGING -> {
-                stopRingingAndSelf()
+                serviceScope.launch {
+                    val stillRinging = runCatching {
+                        withContext(Dispatchers.IO) {
+                            (application as? QrWakeApplication)?.repository?.getRingingLock()?.isRinging == true
+                        }
+                    }.getOrDefault(false)
+                    if (!stillRinging) {
+                        stopRingingAndSelf()
+                    }
+                }
                 return START_NOT_STICKY
             }
 
             ACTION_START_RINGING, null -> {
-                val alarmId = intent?.getLongExtra(EXTRA_ALARM_ID, -1L) ?: -1L
-                val userId = intent?.getStringExtra(EXTRA_USER_ID).orEmpty()
-                val label = intent?.getStringExtra(EXTRA_ALARM_LABEL)
+                val extraAlarmId = intent?.getLongExtra(EXTRA_ALARM_ID, -1L) ?: -1L
+                val extraUserId = intent?.getStringExtra(EXTRA_USER_ID).orEmpty()
+                val extraLabel = intent?.getStringExtra(EXTRA_ALARM_LABEL)
                     ?.takeIf { it.isNotBlank() } ?: "QRWake Alarm"
-                startRinging(alarmId, userId, label)
+
+                // Enter foreground synchronously first to satisfy Android's 5-second FGS contract.
+                val promoted = promoteToForeground(extraAlarmId, extraUserId, extraLabel)
+                if (!promoted) {
+                    stopRingingAndSelf()
+                    return START_NOT_STICKY
+                }
+
+                // Reconcile against persisted Room ringing lock (handles sticky restarts and prevents ghost ringing).
+                serviceScope.launch {
+                    val lock = runCatching {
+                        withContext(Dispatchers.IO) {
+                            (application as? QrWakeApplication)?.repository?.getRingingLock()
+                        }
+                    }.getOrNull()
+
+                    if (lock == null || !lock.isRinging) {
+                        stopRingingAndSelf()
+                        return@launch
+                    }
+
+                    val resolvedAlarmId = lock.alarmId ?: extraAlarmId
+                    val resolvedUserId = lock.userId ?: extraUserId
+                    val resolvedLabel = lock.alarmLabel?.takeIf { it.isNotBlank() } ?: extraLabel
+                    promoteToForeground(resolvedAlarmId, resolvedUserId, resolvedLabel)
+                    startRingingMediaAndActivity(resolvedAlarmId, resolvedUserId, resolvedLabel)
+                }
                 return START_STICKY
             }
 
@@ -56,15 +100,14 @@ class AlarmRingingService : Service() {
         }
     }
 
-    private fun startRinging(alarmId: Long, userId: String, label: String) {
-        // 1. Enter foreground immediately with the full-screen alarm notification.
+    private fun promoteToForeground(alarmId: Long, userId: String, label: String): Boolean {
         val notification = AlarmNotificationHelper.buildRingingNotification(
             context = this,
             alarmId = alarmId,
             userId = userId,
             alarmLabel = label
         )
-        try {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -74,10 +117,14 @@ class AlarmRingingService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            true
         } catch (t: Throwable) {
             Log.e(TAG, "startForeground failed", t)
+            false
         }
+    }
 
+    private fun startRingingMediaAndActivity(alarmId: Long, userId: String, label: String) {
         // Re-triggered while already ringing: keep audio going, just refresh the activity.
         if (isRinging) {
             launchRingingActivity(alarmId, userId, label)
@@ -267,6 +314,7 @@ class AlarmRingingService : Service() {
 
     override fun onDestroy() {
         isRinging = false
+        serviceScope.cancel()
         releaseMediaPlayer()
         stopVibration()
         releaseWakeLock()

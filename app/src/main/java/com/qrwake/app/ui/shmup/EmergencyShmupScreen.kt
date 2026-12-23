@@ -62,6 +62,7 @@ fun EmergencyShmupScreen(
     // invalidates only the draw phase, keeping recomposition off the hot path.
     var frameNanos by remember { mutableLongStateOf(0L) }
     var uiPhase by remember { mutableStateOf(ShmupPhase.PLAYING) }
+    var weaponsPaused by remember { mutableStateOf(true) }
     var victoryDispatched by remember { mutableStateOf(false) }
 
     // Trapped: the system back button/gesture must never bypass the alarm.
@@ -79,6 +80,8 @@ fun EmergencyShmupScreen(
                 engine.step(dt)
                 frameNanos = now
                 if (engine.phase != uiPhase) uiPhase = engine.phase
+                val paused = engine.isWeaponsPausedForIdle
+                if (paused != weaponsPaused) weaponsPaused = paused
             }
         }
     }
@@ -113,11 +116,16 @@ fun EmergencyShmupScreen(
 
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        engine.setTouchHeld(true)
                         moveShipTo(down.position)
                         down.consume()
-                        drag(down.id) { change ->
-                            moveShipTo(change.position)
-                            change.consume()
+                        try {
+                            drag(down.id) { change ->
+                                moveShipTo(change.position)
+                                change.consume()
+                            }
+                        } finally {
+                            engine.setTouchHeld(false)
                         }
                     }
                 }
@@ -134,6 +142,28 @@ fun EmergencyShmupScreen(
             if (tick == Long.MIN_VALUE) {
                 // Unreachable guard that keeps the state read above alive for the compiler.
                 drawRect(color = Color.Transparent)
+            }
+        }
+
+        // Gentle wake-up prompt whenever weapons are paused for no touch input.
+        if (weaponsPaused && (uiPhase == ShmupPhase.PLAYING || uiPhase == ShmupPhase.BOSS_FIGHT)) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 68.dp)
+                    .border(1.5.dp, Color(0xCC38BDF8), RoundedCornerShape(50))
+                    .background(Color(0xCC060A18), RoundedCornerShape(50))
+                    .padding(horizontal = 18.dp, vertical = 10.dp)
+            ) {
+                Text(
+                    text = "TOUCH & DRAG TO FIRE LASERS",
+                    color = Color(0xFF5FE9FF),
+                    fontSize = 13.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 1.2.sp
+                )
             }
         }
 

@@ -51,6 +51,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,6 +75,7 @@ import com.qrwake.app.ui.theme.MidnightNavy
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -114,10 +116,12 @@ fun QrCameraScannerView(
     var camera by remember { mutableStateOf<Camera?>(null) }
     var torchEnabled by remember { mutableStateOf(false) }
     var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var imageAnalysis by remember { mutableStateOf<ImageAnalysis?>(null) }
 
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val throttle = remember { ScanThrottle() }
+    val isDisposed = remember { AtomicBoolean(false) }
     val scanner = remember {
         BarcodeScanning.getClient(
             BarcodeScannerOptions.Builder()
@@ -125,7 +129,7 @@ fun QrCameraScannerView(
                 .build()
         )
     }
-    val onQrScannedState = remember({ onQrScanned }) { onQrScanned }
+    val currentOnQrScanned by rememberUpdatedState(onQrScanned)
 
     // Bind camera when permission is granted.
     LaunchedEffect(hasPermission, previewView, lifecycleOwner) {
@@ -134,6 +138,7 @@ fun QrCameraScannerView(
 
         try {
             val provider = awaitCameraProvider(context)
+            if (isDisposed.get()) return@LaunchedEffect
             cameraProvider = provider
 
             val preview = Preview.Builder().build().also {
@@ -143,13 +148,23 @@ fun QrCameraScannerView(
             val analysis = ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
+            imageAnalysis = analysis
             analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                if (isDisposed.get()) {
+                    try {
+                        imageProxy.close()
+                    } catch (_: Throwable) {
+                        // Ignore.
+                    }
+                    return@setAnalyzer
+                }
                 analyzeImage(
                     imageProxy = imageProxy,
                     scanner = scanner,
                     throttle = throttle,
                     mainHandler = mainHandler,
-                    onQrScanned = onQrScannedState
+                    isDisposed = isDisposed,
+                    onQrScanned = { raw -> currentOnQrScanned(raw) }
                 )
             }
 
@@ -173,6 +188,12 @@ fun QrCameraScannerView(
 
     DisposableEffect(Unit) {
         onDispose {
+            isDisposed.set(true)
+            try {
+                imageAnalysis?.clearAnalyzer()
+            } catch (_: Throwable) {
+                // Ignore.
+            }
             try {
                 cameraProvider?.unbindAll()
             } catch (_: Throwable) {
@@ -277,49 +298,65 @@ private fun analyzeImage(
     scanner: com.google.mlkit.vision.barcode.BarcodeScanner,
     throttle: ScanThrottle,
     mainHandler: Handler,
+    isDisposed: AtomicBoolean,
     onQrScanned: (String) -> Unit
 ) {
     val mediaImage = imageProxy.image
-    if (mediaImage == null) {
-        imageProxy.close()
+    if (mediaImage == null || isDisposed.get()) {
+        try {
+            imageProxy.close()
+        } catch (_: Throwable) {
+            // Ignore.
+        }
         return
     }
-    val inputImage = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-    scanner.process(inputImage)
-        .addOnSuccessListener { barcodes ->
-            val raw = barcodes.firstOrNull { barcode ->
-                barcode.format == Barcode.FORMAT_QR_CODE && !barcode.rawValue.isNullOrBlank()
-            }?.rawValue
-            if (raw != null) {
-                val now = SystemClock.elapsedRealtime()
-                val shouldEmit: Boolean
-                synchronized(throttle) {
-                    val withinWindow = now - throttle.lastEmitAt < SCAN_DEBOUNCE_MS
-                    val duplicate = raw == throttle.lastRaw
-                    shouldEmit = !(withinWindow && duplicate) && !(withinWindow && throttle.lastRaw != null && now - throttle.lastEmitAt < SCAN_DEBOUNCE_MS / 3)
-                    if (shouldEmit) {
-                        throttle.lastRaw = raw
-                        throttle.lastEmitAt = now
+    try {
+        val inputImage = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+        scanner.process(inputImage)
+            .addOnSuccessListener { barcodes ->
+                if (isDisposed.get()) return@addOnSuccessListener
+                val raw = barcodes.firstOrNull { barcode ->
+                    barcode.format == Barcode.FORMAT_QR_CODE && !barcode.rawValue.isNullOrBlank()
+                }?.rawValue
+                if (raw != null) {
+                    val now = SystemClock.elapsedRealtime()
+                    val shouldEmit: Boolean
+                    synchronized(throttle) {
+                        val withinWindow = now - throttle.lastEmitAt < SCAN_DEBOUNCE_MS
+                        val duplicate = raw == throttle.lastRaw
+                        shouldEmit = !(withinWindow && duplicate) && !(withinWindow && throttle.lastRaw != null && now - throttle.lastEmitAt < SCAN_DEBOUNCE_MS / 3)
+                        if (shouldEmit) {
+                            throttle.lastRaw = raw
+                            throttle.lastEmitAt = now
+                        }
                     }
-                }
-                if (shouldEmit) {
-                    mainHandler.post {
-                        try {
-                            onQrScanned(raw)
-                        } catch (t: Throwable) {
-                            Log.e(TAG, "onQrScanned callback failed", t)
+                    if (shouldEmit && !isDisposed.get()) {
+                        mainHandler.post {
+                            if (isDisposed.get()) return@post
+                            try {
+                                onQrScanned(raw)
+                            } catch (t: Throwable) {
+                                Log.e(TAG, "onQrScanned callback failed", t)
+                            }
                         }
                     }
                 }
             }
-        }
-        .addOnCompleteListener {
-            try {
-                imageProxy.close()
-            } catch (_: Throwable) {
-                // Ignore.
+            .addOnCompleteListener {
+                try {
+                    imageProxy.close()
+                } catch (_: Throwable) {
+                    // Ignore.
+                }
             }
+    } catch (t: Throwable) {
+        Log.w(TAG, "Failed to process camera frame", t)
+        try {
+            imageProxy.close()
+        } catch (_: Throwable) {
+            // Ignore.
         }
+    }
 }
 
 @Composable
