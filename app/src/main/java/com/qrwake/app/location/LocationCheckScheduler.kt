@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.Build
 import android.util.Log
 import com.qrwake.app.alarm.computeNextTriggerMillis
+import com.qrwake.app.domain.location.GeofenceEvaluator
 import com.qrwake.app.domain.model.AlarmItem
 import com.qrwake.app.domain.model.LocationCheckSchedulerContract
 import com.qrwake.app.domain.model.LocationDefaults
@@ -51,15 +52,30 @@ class LocationCheckScheduler(context: Context) : LocationCheckSchedulerContract 
                 triggerAtMillis = midnightTriggerAt
             )
 
-            // 2) T-10 minutes before the earliest upcoming enabled alarm.
-            val nextAlarmTriggerAt = activeAlarms.minOfOrNull { alarm ->
-                computeNextTriggerMillis(
+            // 2) T-10 minutes before the earliest upcoming non-skipped enabled alarm.
+            val nextAlarmTriggerAt = activeAlarms.mapNotNull { alarm ->
+                var trigger = computeNextTriggerMillis(
                     hour = alarm.hour,
                     minute = alarm.minute,
                     repeatDaysMask = alarm.repeatDaysMask,
                     nowMillis = now
                 )
-            }
+                val dateKey = GeofenceEvaluator.localDateKey(trigger)
+                if (alarm.skipDateKey == dateKey) {
+                    if (alarm.repeatDaysMask == 0) {
+                        null
+                    } else {
+                        computeNextTriggerMillis(
+                            hour = alarm.hour,
+                            minute = alarm.minute,
+                            repeatDaysMask = alarm.repeatDaysMask,
+                            nowMillis = trigger + 60_000L
+                        )
+                    }
+                } else {
+                    trigger
+                }
+            }.minOrNull()
             val preAlarmTriggerAt = nextAlarmTriggerAt?.let { it - PRE_ALARM_LEAD_MILLIS }
             if (preAlarmTriggerAt != null && preAlarmTriggerAt > now + MIN_SCHEDULE_LEAD_MILLIS) {
                 scheduleTrigger(

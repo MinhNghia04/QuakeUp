@@ -76,7 +76,8 @@ object AlarmNotificationHelper {
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
             description = LOCATION_CHECKUP_CHANNEL_DESCRIPTION
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            // Hide "away from home" wording on locked screens for physical privacy.
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             setShowBadge(true)
             enableVibration(true)
         }
@@ -161,6 +162,13 @@ object AlarmNotificationHelper {
             pendingIntentFlags()
         )
 
+        val publicRedacted = NotificationCompat.Builder(appContext, LOCATION_CHECKUP_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setContentTitle("QuakeUp check-up")
+            .setContentText("Unlock to confirm your upcoming alarm.")
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .build()
+
         val notification = NotificationCompat.Builder(appContext, LOCATION_CHECKUP_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentTitle(title)
@@ -168,7 +176,8 @@ object AlarmNotificationHelper {
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicRedacted)
             .setAutoCancel(true)
             .setOnlyAlertOnce(false)
             .setContentIntent(contentPendingIntent)

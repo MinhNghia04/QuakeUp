@@ -52,6 +52,13 @@ class LocationCheckReceiver : BroadcastReceiver() {
         val scheduler = resolveLocationCheckScheduler(app, context)
 
         try {
+            val nowMillis = System.currentTimeMillis()
+            // Enforce strict daily 2-check quota & eligibility BEFORE waking GPS hardware!
+            val eligible = app.repository.canRunScheduledLocationCheck(kind, nowMillis)
+            if (!eligible) {
+                return
+            }
+
             val point = try {
                 reader.readSingleHighAccuracyFix(LOCATION_FIX_TIMEOUT_MS)
             } catch (t: Throwable) {
@@ -92,17 +99,19 @@ class LocationCheckReceiver : BroadcastReceiver() {
                 Log.e(TAG, "Failed loading enabled alarms for location reschedule", t)
                 return
             }
-            val hasAnyQrLocation = enabledAlarms
+            val configuredUserIds = enabledAlarms
                 .map { it.userId }
                 .distinct()
-                .any { userId ->
+                .filter { userId ->
                     try {
                         app.repository.getUserById(userId)?.hasQrLocation == true
                     } catch (_: Throwable) {
                         false
                     }
                 }
-            scheduler.syncSchedules(enabledAlarms, hasAnyQrLocation)
+                .toSet()
+            val configuredAlarms = enabledAlarms.filter { it.userId in configuredUserIds }
+            scheduler.syncSchedules(configuredAlarms, configuredUserIds.isNotEmpty())
         } catch (t: Throwable) {
             Log.e(TAG, "Failed syncing next location checks", t)
         }

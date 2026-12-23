@@ -55,14 +55,21 @@ class AesGcmLocationCipher(
             .putDouble(latitude)
             .putDouble(longitude)
             .array()
-        val iv = ByteArray(IV_LENGTH_BYTES).also { secureRandom.nextBytes(it) }
         val aad = buildAad(userId)
+        var iv: ByteArray? = null
         var ciphertext: ByteArray? = null
         try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, keyProvider(), GCMParameterSpec(TAG_LENGTH_BITS, iv))
+            // Never pass a caller-supplied IV here: Android Keystore keys with
+            // setRandomizedEncryptionRequired(true) generate their own hardware-random IV
+            // and reject caller IVs with InvalidAlgorithmParameterException.
+            cipher.init(Cipher.ENCRYPT_MODE, keyProvider())
             cipher.updateAAD(aad)
             ciphertext = cipher.doFinal(plaintext)
+            iv = cipher.iv
+            require(iv != null && iv.size == IV_LENGTH_BYTES) {
+                "AES-GCM provider returned invalid IV length"
+            }
 
             return EncryptedLocationBlob(
                 ivBase64 = Base64.getEncoder().encodeToString(iv),
@@ -71,7 +78,7 @@ class AesGcmLocationCipher(
         } finally {
             plaintext.fill(0)
             aad.fill(0)
-            iv.fill(0)
+            iv?.fill(0)
             ciphertext?.fill(0)
         }
     }

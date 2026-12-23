@@ -183,11 +183,13 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
                 val enabledAlarms = app.repository.getEnabledAlarmsForBoot()
-                val hasAnyQrLocation = enabledAlarms
+                val configuredUserIds = enabledAlarms
                     .map { it.userId }
                     .distinct()
-                    .any { uid -> app.repository.getUserById(uid)?.hasQrLocation == true }
-                app.locationCheckScheduler.syncSchedules(enabledAlarms, hasAnyQrLocation)
+                    .filter { uid -> app.repository.getUserById(uid)?.hasQrLocation == true }
+                    .toSet()
+                val configuredAlarms = enabledAlarms.filter { it.userId in configuredUserIds }
+                app.locationCheckScheduler.syncSchedules(configuredAlarms, configuredUserIds.isNotEmpty())
             }
         }
     }
@@ -258,7 +260,8 @@ class MainActivity : ComponentActivity() {
         val snackbarHostState = remember { SnackbarHostState() }
 
         val ringingLock by repo.observeRingingLock().collectAsState(initial = RingingLockState())
-        val midnightCheckup by repo.observeMidnightCheckup().collectAsState(initial = MidnightCheckupState())
+        val midnightCheckupOrNull by repo.observeMidnightCheckup().collectAsState(initial = null)
+        val midnightCheckup = midnightCheckupOrNull ?: MidnightCheckupState()
         val activeUser by repo.observeActiveUser().collectAsState(initial = null)
         val allUsers by repo.observeAllUsers().collectAsState(initial = emptyList())
         val alarms by repo.observeAlarmsForActiveUser().collectAsState(initial = emptyList())
@@ -269,12 +272,13 @@ class MainActivity : ComponentActivity() {
         var practiceShmupOpen by remember { mutableStateOf(false) }
         var activeMidnightCheckupSnapshot by remember { mutableStateOf<MidnightCheckupState?>(null) }
 
-        // Open midnight check-up screen automatically when launched from the midnight push notification.
-        LaunchedEffect(openMidnightCheckupRequested, midnightCheckup) {
+        // Wait until Room emits the actual check-up state before consuming the notification deep-link.
+        LaunchedEffect(openMidnightCheckupRequested, midnightCheckupOrNull) {
+            val loaded = midnightCheckupOrNull ?: return@LaunchedEffect
             if (openMidnightCheckupRequested) {
                 openMidnightCheckupRequested = false
-                if (midnightCheckup.isPending) {
-                    activeMidnightCheckupSnapshot = midnightCheckup
+                if (loaded.isPending) {
+                    activeMidnightCheckupSnapshot = loaded
                 }
             }
         }

@@ -301,6 +301,8 @@ class QrWakeRepository(
                 minute = alarm.minute,
                 repeatDaysMask = alarm.repeatDaysMask,
                 enabled = alarm.enabled,
+                skipDateKey = null,
+                normalFallbackDateKey = null,
                 updatedAt = clock()
             )
             alarmDao.update(updated)
@@ -326,7 +328,12 @@ class QrWakeRepository(
                     return@withLock Result.failure(IllegalArgumentException("Alarm does not belong to the active account"))
                 }
 
-                val updated = existing.copy(enabled = enabled, updatedAt = clock())
+                val updated = existing.copy(
+                    enabled = enabled,
+                    skipDateKey = null,
+                    normalFallbackDateKey = null,
+                    updatedAt = clock()
+                )
                 alarmDao.update(updated)
                 Result.success(updated.toDomain())
             } catch (e: CancellationException) {
@@ -427,6 +434,17 @@ class QrWakeRepository(
             return@withLock Result.failure(IllegalArgumentException("Invalid home coordinates"))
         }
 
+        if (!point.accuracyMeters.isFinite() ||
+            point.accuracyMeters <= 0f ||
+            point.accuracyMeters > MAX_HOME_SETUP_ACCURACY_METERS
+        ) {
+            return@withLock Result.failure(
+                IllegalArgumentException(
+                    "GPS fix is not accurate enough yet (need <= ${MAX_HOME_SETUP_ACCURACY_METERS.toInt()}m). Move near a window and try again."
+                )
+            )
+        }
+
         if (radiusMeters !in LocationDefaults.MIN_PROXIMITY_RADIUS_METERS..
             LocationDefaults.MAX_PROXIMITY_RADIUS_METERS
         ) {
@@ -447,6 +465,7 @@ class QrWakeRepository(
                 qrLocationUpdatedAt = clock()
             )
             userDao.update(updated)
+            clearNormalFallbackForUser(activeUser.id)
             Result.success(updated.toDomain())
         } catch (e: CancellationException) {
             throw e
@@ -486,6 +505,7 @@ class QrWakeRepository(
         try {
             val updated = activeUser.copy(qrLocationRadiusMeters = radiusMeters)
             userDao.update(updated)
+            clearNormalFallbackForUser(activeUser.id)
             Result.success(updated.toDomain())
         } catch (e: CancellationException) {
             throw e
@@ -512,6 +532,7 @@ class QrWakeRepository(
                     qrLocationUpdatedAt = null
                 )
                 userDao.update(updated)
+                clearNormalFallbackForUser(activeUser.id)
 
                 val checkState = locationCheckStateDao.get()
                 if (checkState != null &&
@@ -528,6 +549,20 @@ class QrWakeRepository(
                 Result.failure(t)
             }
         }
+
+    override suspend fun canRunScheduledLocationCheck(
+        kind: LocationCheckKind,
+        nowMillis: Long
+    ): Boolean = stateMutex.withLock {
+        val todayKey = GeofenceEvaluator.localDateKey(nowMillis)
+        val stored = locationCheckStateDao.get()
+        if (stored != null && stored.lastCheckDateKey == todayKey) {
+            if (stored.checksUsedToday >= LocationDefaults.MAX_AUTOMATIC_CHECKS_PER_DAY) return@withLock false
+            if (kind == LocationCheckKind.MIDNIGHT && stored.lastMidnightCheckDateKey == todayKey) return@withLock false
+            if (kind == LocationCheckKind.PRE_ALARM_10M && stored.lastPreAlarmCheckDateKey == todayKey) return@withLock false
+        }
+        resolveNextConfiguredAlarm(kind, nowMillis, todayKey) != null
+    }
 
     override suspend fun evaluateScheduledLocationCheck(
         kind: LocationCheckKind,
@@ -558,19 +593,22 @@ class QrWakeRepository(
             return@withLock LocationCheckOutcome.DailyQuotaReached
         }
 
-        val enabledAlarmEntities = alarmDao.getEnabled()
-        val upcomingAlarm = GeofenceEvaluator.findNextUpcomingAlarmForDate(
-            alarms = enabledAlarmEntities.map { it.toDomain() },
-            nowMillis = nowMillis,
-            targetDateKey = todayKey
-        ) ?: return@withLock LocationCheckOutcome.NoUpcomingAlarm
-
-        val owner = userDao.getById(upcomingAlarm.userId)
-        val iv = owner?.encryptedLocIv
-        val ciphertext = owner?.encryptedLocCiphertext
-        if (owner == null || iv.isNullOrBlank() || ciphertext.isNullOrBlank()) {
-            return@withLock LocationCheckOutcome.NotConfigured
+        val resolved = resolveNextConfiguredAlarm(kind, nowMillis, todayKey)
+        if (resolved == null) {
+            val anyUpcomingUnconfigured = GeofenceEvaluator.findNextUpcomingAlarmForDate(
+                alarms = alarmDao.getEnabled().map { it.toDomain() },
+                nowMillis = nowMillis,
+                targetDateKey = todayKey
+            ) != null
+            return@withLock if (anyUpcomingUnconfigured) {
+                LocationCheckOutcome.NotConfigured
+            } else {
+                LocationCheckOutcome.NoUpcomingAlarm
+            }
         }
+        val (upcomingAlarm, owner, targetDateKey) = resolved
+        val iv = owner.encryptedLocIv!!
+        val ciphertext = owner.encryptedLocCiphertext!!
 
         // Decrypt in RAM only; plaintext coordinates are never persisted, logged, or returned.
         val homeCoordinates = locationCipher.decrypt(owner.id, iv, ciphertext)
@@ -638,7 +676,7 @@ class QrWakeRepository(
                             checkedState.copy(
                                 pendingMidnightCheckup = true,
                                 pendingUserId = owner.id,
-                                pendingDateKey = todayKey,
+                                pendingDateKey = targetDateKey,
                                 pendingAlarmId = upcomingAlarm.id,
                                 pendingAlarmLabel = upcomingAlarm.label,
                                 pendingAlarmTimeText = upcomingAlarm.formattedTime(),
@@ -649,7 +687,7 @@ class QrWakeRepository(
                             alarmId = upcomingAlarm.id,
                             alarmLabel = upcomingAlarm.label,
                             alarmTimeText = upcomingAlarm.formattedTime(),
-                            dateKey = todayKey
+                            dateKey = targetDateKey
                         )
                     }
 
@@ -658,7 +696,7 @@ class QrWakeRepository(
                         if (alarmEntity != null) {
                             alarmDao.update(
                                 alarmEntity.copy(
-                                    normalFallbackDateKey = todayKey,
+                                    normalFallbackDateKey = targetDateKey,
                                     updatedAt = clock()
                                 )
                             )
@@ -674,7 +712,7 @@ class QrWakeRepository(
                         LocationCheckOutcome.AwayTriggeredNormalFallback(
                             alarmId = upcomingAlarm.id,
                             alarmLabel = upcomingAlarm.label,
-                            dateKey = todayKey
+                            dateKey = targetDateKey
                         )
                     }
                 }
@@ -686,12 +724,16 @@ class QrWakeRepository(
         if (isRinging()) return@withLock Result.failure(RingingLockedException())
 
         try {
+            val activeUser = getActiveUserEntity()
+                ?: return@withLock Result.failure(IllegalStateException("No active account is signed in"))
             val state = locationCheckStateDao.get()
-            if (state != null) {
-                val cleared = state.clearedPending()
-                if (cleared != state) {
-                    locationCheckStateDao.upsert(cleared)
+            if (state != null && state.pendingMidnightCheckup) {
+                if (state.pendingUserId != null && state.pendingUserId != activeUser.id) {
+                    return@withLock Result.failure(
+                        IllegalStateException("Pending check-up belongs to a different account")
+                    )
                 }
+                locationCheckStateDao.upsert(state.clearedPending())
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -705,8 +747,15 @@ class QrWakeRepository(
         if (isRinging()) return@withLock Result.failure(RingingLockedException())
 
         try {
+            val activeUser = getActiveUserEntity()
+                ?: return@withLock Result.failure(IllegalStateException("No active account is signed in"))
             val state = locationCheckStateDao.get() ?: return@withLock Result.success(null)
             if (!state.pendingMidnightCheckup) return@withLock Result.success(null)
+            if (state.pendingUserId != null && state.pendingUserId != activeUser.id) {
+                return@withLock Result.failure(
+                    IllegalStateException("Pending check-up belongs to a different account")
+                )
+            }
 
             val alarmId = state.pendingAlarmId
             val pendingDateKey = state.pendingDateKey
@@ -716,7 +765,7 @@ class QrWakeRepository(
             }
 
             val alarm = alarmDao.getById(alarmId)
-            if (alarm == null) {
+            if (alarm == null || alarm.userId != activeUser.id || !alarm.enabled) {
                 locationCheckStateDao.upsert(state.clearedPending())
                 return@withLock Result.success(null)
             }
@@ -895,6 +944,57 @@ class QrWakeRepository(
         return userDao.getById(activeId)
     }
 
+    private suspend fun resolveNextConfiguredAlarm(
+        kind: LocationCheckKind,
+        nowMillis: Long,
+        todayKey: String
+    ): Triple<AlarmItem, UserEntity, String>? {
+        val enabledEntities = alarmDao.getEnabled()
+        if (enabledEntities.isEmpty()) return null
+
+        val ownersById = mutableMapOf<String, UserEntity>()
+        val configuredAlarms = enabledEntities.mapNotNull { entity ->
+            val owner = ownersById.getOrPut(entity.userId) {
+                userDao.getById(entity.userId) ?: return@mapNotNull null
+            }
+            if (!owner.hasStoredQrLocation()) return@mapNotNull null
+            entity.toDomain()
+        }
+        if (configuredAlarms.isEmpty()) return null
+
+        // First look for an upcoming alarm on todayKey.
+        GeofenceEvaluator.findNextUpcomingAlarmForDate(configuredAlarms, nowMillis, todayKey)?.let { alarm ->
+            val owner = ownersById[alarm.userId] ?: return null
+            return Triple(alarm, owner, todayKey)
+        }
+
+        // For PRE_ALARM_10M late at night (e.g., 23:55 checking a 00:05 alarm), also check tomorrow's date!
+        if (kind == LocationCheckKind.PRE_ALARM_10M) {
+            val tomorrowMillis = nowMillis + 20 * 60_000L
+            val tomorrowKey = GeofenceEvaluator.localDateKey(tomorrowMillis)
+            if (tomorrowKey != todayKey) {
+                GeofenceEvaluator.findNextUpcomingAlarmForDate(
+                    alarms = configuredAlarms,
+                    nowMillis = nowMillis,
+                    targetDateKey = tomorrowKey
+                )?.let { alarm ->
+                    val owner = ownersById[alarm.userId] ?: return null
+                    return Triple(alarm, owner, tomorrowKey)
+                }
+            }
+        }
+        return null
+    }
+
+    private suspend fun clearNormalFallbackForUser(userId: String) {
+        val alarms = alarmDao.getForUser(userId)
+        for (alarm in alarms) {
+            if (alarm.normalFallbackDateKey != null) {
+                alarmDao.update(alarm.copy(normalFallbackDateKey = null, updatedAt = clock()))
+            }
+        }
+    }
+
     private suspend fun clearRingingLockInternal(lock: RingingLockEntity) {
         verifiedEmergencyLockTimestamp = null
         verifiedEmergencyLockUserId = null
@@ -902,8 +1002,18 @@ class QrWakeRepository(
 
         val alarmId = lock.alarmId ?: return
         val alarm = alarmDao.getById(alarmId) ?: return
-        if (alarm.userId == lock.userId && alarm.repeatDaysMask == 0 && alarm.enabled) {
-            alarmDao.update(alarm.copy(enabled = false, updatedAt = clock()))
+        if (alarm.userId == lock.userId) {
+            val disableOneShot = alarm.repeatDaysMask == 0 && alarm.enabled
+            val clearFallback = alarm.normalFallbackDateKey != null
+            if (disableOneShot || clearFallback) {
+                alarmDao.update(
+                    alarm.copy(
+                        enabled = if (disableOneShot) false else alarm.enabled,
+                        normalFallbackDateKey = null,
+                        updatedAt = clock()
+                    )
+                )
+            }
         }
     }
 
@@ -913,6 +1023,7 @@ class QrWakeRepository(
     companion object {
         const val MIN_PASSWORD_LENGTH = 4
         const val DEFAULT_ALARM_LABEL = "Alarm"
+        const val MAX_HOME_SETUP_ACCURACY_METERS = 50f
         private const val SINGLETON_ID = 1
         private const val REPEAT_MASK = 0x7F
 

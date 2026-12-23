@@ -50,6 +50,11 @@ interface AppRepository {
 
     suspend fun clearQrHomeLocationForActiveUser(password: String): Result<UserAccount>
 
+    suspend fun canRunScheduledLocationCheck(
+        kind: LocationCheckKind,
+        nowMillis: Long
+    ): Boolean
+
     suspend fun evaluateScheduledLocationCheck(
         kind: LocationCheckKind,
         currentPoint: GeoPoint,

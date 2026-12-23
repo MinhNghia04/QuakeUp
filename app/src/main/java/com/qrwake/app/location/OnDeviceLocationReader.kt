@@ -82,20 +82,12 @@ class OnDeviceLocationReader(context: Context) : LocationReaderContract {
     }
 
     /**
-     * Prefers GPS (high accuracy). Falls back to the platform fused provider on API 31+ when GPS
-     * is switched off, then to the network provider. Returns null when nothing is enabled.
+     * Strictly uses on-device GPS (high accuracy). Never uses NETWORK_PROVIDER so cell/Wi-Fi
+     * triangulation endpoints are not queried; returns null when GPS is disabled.
      */
     private fun selectProvider(manager: LocationManager): String? {
         if (isProviderUsable(manager, LocationManager.GPS_PROVIDER)) {
             return LocationManager.GPS_PROVIDER
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (isProviderUsable(manager, LocationManager.FUSED_PROVIDER)) {
-                return LocationManager.FUSED_PROVIDER
-            }
-        }
-        if (isProviderUsable(manager, LocationManager.NETWORK_PROVIDER)) {
-            return LocationManager.NETWORK_PROVIDER
         }
         return null
     }
