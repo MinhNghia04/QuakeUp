@@ -52,7 +52,7 @@ class AlarmReceiver : BroadcastReceiver() {
         }
 
         val userId = alarm?.userId ?: extrasUserId
-        val label = alarm?.label?.takeIf { it.isNotBlank() } ?: extrasLabel.ifBlank { "QRWake Alarm" }
+        val label = alarm?.label?.takeIf { it.isNotBlank() } ?: extrasLabel.ifBlank { "QuakeUp Alarm" }
         if (alarmId < 0L && userId.isBlank()) {
             Log.w(TAG, "Ignoring malformed alarm trigger without alarm id or user id")
             return

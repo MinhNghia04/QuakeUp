@@ -154,7 +154,7 @@ fun AlarmsDashboardScreen(
                                 }
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    text = "Without exact alarm access, alarms may ring late. Grant the permission so QRWake can ring on time.",
+                                    text = "Without exact alarm access, alarms may ring late. Grant the permission so QuakeUp can ring on time.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = OnAmberContainer
                                 )
@@ -202,7 +202,7 @@ fun AlarmsDashboardScreen(
                                 )
                                 Spacer(Modifier.height(4.dp))
                                 Text(
-                                    text = "Tap + to create your first QRWake alarm.",
+                                    text = "Tap + to create your first QuakeUp alarm.",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

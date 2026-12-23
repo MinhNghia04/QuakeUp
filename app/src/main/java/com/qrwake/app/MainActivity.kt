@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -38,6 +39,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -68,6 +70,7 @@ import com.qrwake.app.domain.model.UserAccount
 import com.qrwake.app.ui.alarms.AlarmsDashboardScreen
 import com.qrwake.app.ui.auth.AuthScreen
 import com.qrwake.app.ui.qr.QrManagementScreen
+import com.qrwake.app.ui.shmup.EmergencyShmupScreen
 import com.qrwake.app.ui.theme.CoralOrange
 import com.qrwake.app.ui.theme.ElectricCyan
 import com.qrwake.app.ui.theme.Emerald
@@ -201,7 +204,7 @@ class MainActivity : ComponentActivity() {
             action = AlarmRingingService.ACTION_START_RINGING
             putExtra(AlarmRingingService.EXTRA_ALARM_ID, lock.alarmId ?: -1L)
             putExtra(AlarmRingingService.EXTRA_USER_ID, lock.userId.orEmpty())
-            putExtra(AlarmRingingService.EXTRA_ALARM_LABEL, lock.alarmLabel ?: "QRWake Alarm")
+            putExtra(AlarmRingingService.EXTRA_ALARM_LABEL, lock.alarmLabel ?: "QuakeUp Alarm")
         }
         runCatching {
             ContextCompat.startForegroundService(this, serviceIntent)
@@ -214,7 +217,7 @@ class MainActivity : ComponentActivity() {
             )
             putExtra(AlarmRingingService.EXTRA_ALARM_ID, lock.alarmId ?: -1L)
             putExtra(AlarmRingingService.EXTRA_USER_ID, lock.userId.orEmpty())
-            putExtra(AlarmRingingService.EXTRA_ALARM_LABEL, lock.alarmLabel ?: "QRWake Alarm")
+            putExtra(AlarmRingingService.EXTRA_ALARM_LABEL, lock.alarmLabel ?: "QuakeUp Alarm")
         }
         startActivity(activityIntent)
     }
@@ -235,6 +238,7 @@ class MainActivity : ComponentActivity() {
         var selectedTab by remember { mutableStateOf(MainTab.ALARMS) }
         var authError by remember { mutableStateOf<String?>(null) }
         var authBusy by remember { mutableStateOf(false) }
+        var practiceShmupOpen by remember { mutableStateOf(false) }
 
         // If user just completed Emergency Shmup, guide them straight to QR Key tab to print a replacement key.
         LaunchedEffect(openQrTabRequested) {
@@ -248,6 +252,7 @@ class MainActivity : ComponentActivity() {
         // Reactive hard lock redirect: whenever an alarm is ringing, block all app UI immediately.
         LaunchedEffect(ringingLock.isRinging, ringingLock.triggeredAt) {
             if (ringingLock.isRinging) {
+                practiceShmupOpen = false
                 wipePendingSecret()
                 ensureRingingServiceAndRedirect(ringingLock)
             }
@@ -288,6 +293,23 @@ class MainActivity : ComponentActivity() {
         }
 
         val currentUser = activeUser
+        if (currentUser != null && practiceShmupOpen) {
+            EmergencyShmupScreen(
+                alarmLabel = "Practice Mode",
+                ringingUsername = currentUser.username,
+                onVictory = {
+                    practiceShmupOpen = false
+                    scope.launch {
+                        snackbarHostState.showSnackbar("Snooze Dreadnought defeated! Practice run cleared.")
+                    }
+                },
+                onBackToQrScanner = {
+                    practiceShmupOpen = false
+                }
+            )
+            return
+        }
+
         if (currentUser == null) {
             AuthScreen(
                 existingUsers = allUsers,
@@ -529,7 +551,7 @@ class MainActivity : ComponentActivity() {
                                     context = this@MainActivity,
                                     uriString = export.uriString,
                                     mimeType = export.mimeType,
-                                    title = "Share QRWake Unlock Key"
+                                    title = "Share QuakeUp Unlock Key"
                                 )
                                 runCatching { startActivity(shareIntent) }.onFailure {
                                     isLaunchingShareSheet = false
@@ -546,6 +568,9 @@ class MainActivity : ComponentActivity() {
                         AccountProfileScreen(
                             user = currentUser,
                             alarmCount = alarms.size,
+                            onLaunchPracticeShmup = {
+                                practiceShmupOpen = true
+                            },
                             onLogout = {
                                 scope.launch {
                                     wipePendingSecret()
@@ -571,6 +596,7 @@ class MainActivity : ComponentActivity() {
 private fun AccountProfileScreen(
     user: UserAccount,
     alarmCount: Int,
+    onLaunchPracticeShmup: () -> Unit,
     onLogout: () -> Unit
 ) {
     Surface(
@@ -690,7 +716,30 @@ private fun AccountProfileScreen(
                 }
             }
 
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(20.dp))
+
+            OutlinedButton(
+                onClick = onLaunchPracticeShmup,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.RocketLaunch,
+                    contentDescription = null,
+                    tint = ElectricCyan,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Playtest Emergency Shmup (Practice)",
+                    fontWeight = FontWeight.Bold,
+                    color = ElectricCyan
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
 
             Button(
                 onClick = onLogout,

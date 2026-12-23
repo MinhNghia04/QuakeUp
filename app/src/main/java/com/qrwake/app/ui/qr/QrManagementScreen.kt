@@ -133,7 +133,7 @@ fun QrManagementScreen(
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = "QRWake does not keep your QR secret on this device.",
+                                    text = "QuakeUp does not keep your QR secret on this device.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -214,7 +214,7 @@ fun QrManagementScreen(
                         Text(
                             text = "When you generate a new key, the QR code is shown exactly once. " +
                                 "Save it as PNG or PDF and print it immediately — after you close the reveal screen, " +
-                                "QRWake cannot show it again.",
+                                "QuakeUp cannot show it again.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

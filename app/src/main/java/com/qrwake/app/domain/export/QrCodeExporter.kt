@@ -160,7 +160,7 @@ class QrCodeExporter : QrExporter {
         }
         drawFittedCenteredText(
             canvas = canvas,
-            text = "QRWake — Alarm Unlock Key",
+            text = "QuakeUp — Alarm Unlock Key",
             centerX = PNG_CARD_WIDTH / 2f,
             baselineY = 148f,
             paint = titlePaint,
@@ -248,7 +248,7 @@ class QrCodeExporter : QrExporter {
         }
         drawFittedCenteredText(
             canvas = canvas,
-            text = "Keep this key away from your bedside • Scan with QRWake to silence a ringing alarm",
+            text = "Keep this key away from your bedside • Scan with QuakeUp to silence a ringing alarm",
             centerX = PNG_CARD_WIDTH / 2f,
             baselineY = 1446f,
             paint = footerPaint,
@@ -296,7 +296,7 @@ class QrCodeExporter : QrExporter {
         }
         drawFittedCenteredText(
             canvas = canvas,
-            text = "QRWake — Alarm Unlock Key",
+            text = "QuakeUp — Alarm Unlock Key",
             centerX = centerX,
             baselineY = 88f,
             paint = titlePaint,
@@ -397,7 +397,7 @@ class QrCodeExporter : QrExporter {
 
         val instructions = listOf(
             "1. Print at full size and tape this poster on a wall far from your bed.",
-            "2. When your alarm rings, open QRWake and scan this QR code to unlock it.",
+            "2. When your alarm rings, open QuakeUp and scan this QR code to unlock it.",
             "3. Shown once only. Generating a new key immediately invalidates this poster."
         )
         val instructionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -442,7 +442,7 @@ class QrCodeExporter : QrExporter {
         }
         drawFittedCenteredText(
             canvas = canvas,
-            text = "QRWake offline alarm unlock poster  •  Key #v${secret.keyVersion}",
+            text = "QuakeUp offline alarm unlock poster  •  Key #v${secret.keyVersion}",
             centerX = centerX,
             baselineY = 792f,
             paint = footerPaint,
@@ -584,11 +584,11 @@ class QrCodeExporter : QrExporter {
 
     private fun buildFileName(secret: OneTimeQrSecret, extension: String): String {
         val safeUser = secret.username.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "user" }
-        return "qrwake_key_v${secret.keyVersion}_${safeUser}_${secret.createdAt}.$extension"
+        return "quakeup_key_v${secret.keyVersion}_${safeUser}_${secret.createdAt}.$extension"
     }
 
     companion object {
-        private const val EXPORT_FOLDER = "QRWake"
+        private const val EXPORT_FOLDER = "QuakeUp"
         private const val EXPORT_DIR_NAME = "exports"
         private const val MIME_PNG = "image/png"
         private const val MIME_PDF = "application/pdf"

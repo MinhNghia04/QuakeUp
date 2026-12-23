@@ -107,7 +107,7 @@ fun AuthScreen(
                 ) {
                     Spacer(Modifier.height(24.dp))
                     Text(
-                        text = "QRWake",
+                        text = "QuakeUp",
                         style = MaterialTheme.typography.displaySmall,
                         fontWeight = FontWeight.ExtraBold,
                         color = CoralOrange

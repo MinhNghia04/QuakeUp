@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "QRWake"
+rootProject.name = "QuakeUp"
 include(":app")

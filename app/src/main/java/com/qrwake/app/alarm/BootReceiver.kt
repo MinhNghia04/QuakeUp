@@ -67,7 +67,7 @@ class BootReceiver : BroadcastReceiver() {
                 putExtra(AlarmRingingService.EXTRA_USER_ID, ringLock.userId.orEmpty())
                 putExtra(
                     AlarmRingingService.EXTRA_ALARM_LABEL,
-                    ringLock.alarmLabel?.takeIf { it.isNotBlank() } ?: "QRWake Alarm"
+                    ringLock.alarmLabel?.takeIf { it.isNotBlank() } ?: "QuakeUp Alarm"
                 )
             }
             try {

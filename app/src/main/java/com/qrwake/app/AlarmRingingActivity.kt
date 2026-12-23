@@ -165,7 +165,7 @@ class AlarmRingingActivity : ComponentActivity() {
                                 isScanFeedbackError = true
                             }
                             is QrVerificationResult.MalformedQr -> {
-                                lastScanFeedback = "Not a valid QRWake unlock code."
+                                lastScanFeedback = "Not a valid QuakeUp unlock code."
                                 isScanFeedbackError = true
                             }
                             is QrVerificationResult.NoActiveRingingAlarm -> {

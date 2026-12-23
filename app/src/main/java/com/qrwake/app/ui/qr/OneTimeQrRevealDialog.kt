@@ -57,7 +57,7 @@ import com.qrwake.app.ui.theme.Emerald
 import com.qrwake.app.ui.theme.OnAmberContainer
 
 private const val ONE_TIME_WARNING =
-    "SHOWN ONCE ONLY — Save PNG or PDF now! Once you close this screen, QRWake permanently " +
+    "SHOWN ONCE ONLY — Save PNG or PDF now! Once you close this screen, QuakeUp permanently " +
         "forgets the QR image so you cannot cheat while an alarm is ringing."
 
 /**

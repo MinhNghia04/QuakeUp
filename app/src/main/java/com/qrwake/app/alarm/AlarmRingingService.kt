@@ -65,7 +65,7 @@ class AlarmRingingService : Service() {
                 val extraAlarmId = intent?.getLongExtra(EXTRA_ALARM_ID, -1L) ?: -1L
                 val extraUserId = intent?.getStringExtra(EXTRA_USER_ID).orEmpty()
                 val extraLabel = intent?.getStringExtra(EXTRA_ALARM_LABEL)
-                    ?.takeIf { it.isNotBlank() } ?: "QRWake Alarm"
+                    ?.takeIf { it.isNotBlank() } ?: "QuakeUp Alarm"
 
                 // Enter foreground synchronously first to satisfy Android's 5-second FGS contract.
                 val promoted = promoteToForeground(extraAlarmId, extraUserId, extraLabel)
@@ -222,7 +222,7 @@ class AlarmRingingService : Service() {
             val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
             val lock = powerManager.newWakeLock(
                 PowerManager.PARTIAL_WAKE_LOCK,
-                "QRWake:AlarmRingingService"
+                "QuakeUp:AlarmRingingService"
             )
             lock.setReferenceCounted(false)
             lock.acquire(WAKE_LOCK_TIMEOUT_MS)

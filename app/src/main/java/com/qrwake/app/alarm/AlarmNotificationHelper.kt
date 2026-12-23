@@ -72,7 +72,7 @@ object AlarmNotificationHelper {
             pendingIntentFlags()
         )
 
-        val title = alarmLabel.ifBlank { "QRWake Alarm" }
+        val title = alarmLabel.ifBlank { "QuakeUp Alarm" }
         return NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentTitle(title)
