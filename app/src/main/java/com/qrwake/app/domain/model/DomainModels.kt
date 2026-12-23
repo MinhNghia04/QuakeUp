@@ -1,7 +1,17 @@
 package com.qrwake.app.domain.model
 
+object LocationDefaults {
+    const val DEFAULT_PROXIMITY_RADIUS_METERS = 25
+    const val MIN_PROXIMITY_RADIUS_METERS = 15
+    const val MAX_PROXIMITY_RADIUS_METERS = 50
+    const val MAX_AUTOMATIC_CHECKS_PER_DAY = 2
+    const val PRE_ALARM_LEAD_MINUTES = 10
+    val RADIUS_PRESETS_METERS = listOf(15, 25, 35, 50)
+}
+
 /**
- * Public user metadata. Password hashes and QR secret hashes NEVER leave the data/security layer.
+ * Public user metadata. Password hashes, QR secret hashes, and encrypted home coordinates
+ * NEVER leave the data/security layer in plaintext.
  */
 data class UserAccount(
     val id: String,
@@ -9,12 +19,18 @@ data class UserAccount(
     val qrKeyVersion: Int,
     val qrCreatedAt: Long?,
     val hasActiveQr: Boolean,
-    val createdAt: Long
+    val createdAt: Long,
+    val hasQrLocation: Boolean = false,
+    val qrLocationRadiusMeters: Int = LocationDefaults.DEFAULT_PROXIMITY_RADIUS_METERS,
+    val qrLocationUpdatedAt: Long? = null
 )
 
 /**
  * Alarm schedule belonging to a specific user account.
  * [repeatDaysMask] uses bits 0..6 for Mon..Sun (0 = one-shot).
+ * [skipDateKey] ("YYYY-MM-DD") skips ringing on that single date (from Midnight check-up "No").
+ * [normalFallbackDateKey] ("YYYY-MM-DD") disables QR enforcement and rings as a normal dismissable
+ * alarm on that single date (from T-10m pre-alarm away check).
  */
 data class AlarmItem(
     val id: Long = 0L,
@@ -25,21 +41,77 @@ data class AlarmItem(
     val repeatDaysMask: Int = 0,
     val enabled: Boolean = true,
     val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val skipDateKey: String? = null,
+    val normalFallbackDateKey: String? = null
 ) {
     fun formattedTime(): String = String.format("%02d:%02d", hour, minute)
 }
 
 /**
  * Persistent ringing lock state. While [isRinging] is true, ALL alarm creation/editing/toggling,
- * QR regeneration, and account switching/logout MUST be strictly blocked.
+ * QR regeneration, home location edits, and account switching/logout MUST be strictly blocked.
+ * When [isNormalFallback] is true, the T-10m away check downgraded this occurrence to a normal
+ * dismissable alarm (no QR/shmup required).
  */
 data class RingingLockState(
     val isRinging: Boolean = false,
     val alarmId: Long? = null,
     val userId: String? = null,
     val alarmLabel: String? = null,
-    val triggeredAt: Long? = null
+    val triggeredAt: Long? = null,
+    val isNormalFallback: Boolean = false
+)
+
+/**
+ * Ephemeral in-memory GPS reading. Never persisted to SQLite, logs, notifications, or UI.
+ */
+data class GeoPoint(
+    val latitude: Double,
+    val longitude: Double,
+    val accuracyMeters: Float,
+    val isMock: Boolean = false
+)
+
+enum class LocationCheckKind {
+    MIDNIGHT,
+    PRE_ALARM_10M
+}
+
+sealed class LocationCheckOutcome {
+    data object AtHome : LocationCheckOutcome()
+    data class AwayTriggeredMidnightCheckup(
+        val alarmId: Long,
+        val alarmLabel: String,
+        val alarmTimeText: String,
+        val dateKey: String
+    ) : LocationCheckOutcome()
+
+    data class AwayTriggeredNormalFallback(
+        val alarmId: Long,
+        val alarmLabel: String,
+        val dateKey: String
+    ) : LocationCheckOutcome()
+
+    data object NotConfigured : LocationCheckOutcome()
+    data object NoUpcomingAlarm : LocationCheckOutcome()
+    data object MockLocationRejected : LocationCheckOutcome()
+    data object LowAccuracyIgnored : LocationCheckOutcome()
+    data object DailyQuotaReached : LocationCheckOutcome()
+}
+
+/**
+ * Persisted pending midnight check-up prompting the user to confirm whether they are heading
+ * home for tomorrow's alarm or want to skip today's alarm.
+ */
+data class MidnightCheckupState(
+    val isPending: Boolean = false,
+    val userId: String? = null,
+    val dateKey: String? = null,
+    val alarmId: Long? = null,
+    val alarmLabel: String? = null,
+    val alarmTimeText: String? = null,
+    val createdAt: Long? = null
 )
 
 /**

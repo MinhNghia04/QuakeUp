@@ -10,12 +10,14 @@ interface AppRepository {
     fun observeAllUsers(): Flow<List<UserAccount>>
     fun observeAlarmsForActiveUser(): Flow<List<AlarmItem>>
     fun observeRingingLock(): Flow<RingingLockState>
+    fun observeMidnightCheckup(): Flow<MidnightCheckupState>
 
     suspend fun getActiveUser(): UserAccount?
     suspend fun getUserById(userId: String): UserAccount?
     suspend fun getAlarmById(alarmId: Long): AlarmItem?
     suspend fun getEnabledAlarmsForBoot(): List<AlarmItem>
     suspend fun getRingingLock(): RingingLockState
+    suspend fun getMidnightCheckup(): MidnightCheckupState
 
     suspend fun registerAccount(username: String, password: String): Result<UserAccount>
     suspend fun loginAccount(username: String, password: String): Result<UserAccount>
@@ -35,9 +37,38 @@ interface AppRepository {
 
     suspend fun generateNewOneTimeQrForActiveUser(): Result<OneTimeQrSecret>
 
-    suspend fun enterRingingLock(alarmId: Long, userId: String, alarmLabel: String): RingingLockState
+    suspend fun setQrHomeLocationForActiveUser(
+        password: String,
+        point: GeoPoint,
+        radiusMeters: Int = LocationDefaults.DEFAULT_PROXIMITY_RADIUS_METERS
+    ): Result<UserAccount>
+
+    suspend fun updateQrHomeLocationRadiusForActiveUser(
+        password: String,
+        radiusMeters: Int
+    ): Result<UserAccount>
+
+    suspend fun clearQrHomeLocationForActiveUser(password: String): Result<UserAccount>
+
+    suspend fun evaluateScheduledLocationCheck(
+        kind: LocationCheckKind,
+        currentPoint: GeoPoint,
+        nowMillis: Long
+    ): LocationCheckOutcome
+
+    suspend fun confirmGoingHomeForMidnightCheckup(): Result<Unit>
+    suspend fun skipTodayAlarmForMidnightCheckup(): Result<AlarmItem?>
+
+    suspend fun enterRingingLock(
+        alarmId: Long,
+        userId: String,
+        alarmLabel: String,
+        isNormalFallback: Boolean = false
+    ): RingingLockState
+
     suspend fun verifyScannedQrForRingingAlarm(rawPayload: String): QrVerificationResult
     suspend fun clearRingingLockByQr(rawPayload: String): QrVerificationResult
+    suspend fun clearNormalFallbackRingingLock(): Result<Unit>
 
     suspend fun verifyEmergencyPasswordForRingingAlarm(password: String): Boolean
     suspend fun clearRingingLockByEmergencyShmup(passwordVerified: Boolean): Result<Unit>
@@ -57,4 +88,15 @@ interface AlarmSchedulerContract {
     fun rescheduleAll(alarms: List<AlarmItem>)
     fun triggerImmediateTestRing(alarm: AlarmItem)
     fun stopRingingService()
+}
+
+interface LocationReaderContract {
+    fun hasFineLocationPermission(): Boolean
+    fun hasBackgroundLocationPermission(): Boolean
+    suspend fun readSingleHighAccuracyFix(timeoutMs: Long = 15_000L): GeoPoint?
+}
+
+interface LocationCheckSchedulerContract {
+    fun syncSchedules(enabledAlarms: List<AlarmItem>, hasAnyQrLocation: Boolean)
+    fun cancelAll()
 }

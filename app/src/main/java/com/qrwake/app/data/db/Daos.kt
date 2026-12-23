@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 
 @Dao
 interface UserDao {
@@ -83,4 +84,32 @@ interface SessionDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(session: SessionEntity)
+}
+
+@Dao
+interface LocationCheckStateDao {
+    @Query("SELECT * FROM location_check_state WHERE singletonId = 1 LIMIT 1")
+    fun observe(): Flow<LocationCheckStateEntity?>
+
+    @Query("SELECT * FROM location_check_state WHERE singletonId = 1 LIMIT 1")
+    suspend fun get(): LocationCheckStateEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(state: LocationCheckStateEntity)
+}
+
+/**
+ * Pure in-memory fallback implementation used when a repository is constructed directly in
+ * JVM tests without a Room database. Production code always supplies the Room DAO.
+ */
+class InMemoryLocationCheckStateDao : LocationCheckStateDao {
+    private val state = MutableStateFlow<LocationCheckStateEntity?>(null)
+
+    override fun observe(): Flow<LocationCheckStateEntity?> = state
+
+    override suspend fun get(): LocationCheckStateEntity? = state.value
+
+    override suspend fun upsert(state: LocationCheckStateEntity) {
+        this.state.value = state
+    }
 }

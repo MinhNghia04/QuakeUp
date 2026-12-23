@@ -3,22 +3,38 @@ package com.qrwake.app.data.repository
 import com.qrwake.app.data.db.AlarmDao
 import com.qrwake.app.data.db.AlarmEntity
 import com.qrwake.app.data.db.AppDatabase
+import com.qrwake.app.data.db.InMemoryLocationCheckStateDao
+import com.qrwake.app.data.db.LocationCheckStateDao
+import com.qrwake.app.data.db.LocationCheckStateEntity
 import com.qrwake.app.data.db.RingingLockDao
 import com.qrwake.app.data.db.RingingLockEntity
 import com.qrwake.app.data.db.SessionDao
 import com.qrwake.app.data.db.SessionEntity
 import com.qrwake.app.data.db.UserDao
 import com.qrwake.app.data.db.UserEntity
+import com.qrwake.app.data.db.clearedPending
+import com.qrwake.app.data.db.hasStoredQrLocation
 import com.qrwake.app.data.db.toDomain
+import com.qrwake.app.data.db.toMidnightCheckupState
+import com.qrwake.app.domain.location.GeofenceEvaluator
+import com.qrwake.app.domain.location.ProximityDecision
 import com.qrwake.app.domain.model.AlarmItem
 import com.qrwake.app.domain.model.AppRepository
+import com.qrwake.app.domain.model.GeoPoint
+import com.qrwake.app.domain.model.LocationCheckKind
+import com.qrwake.app.domain.model.LocationCheckOutcome
+import com.qrwake.app.domain.model.LocationDefaults
+import com.qrwake.app.domain.model.MidnightCheckupState
 import com.qrwake.app.domain.model.OneTimeQrSecret
 import com.qrwake.app.domain.model.QrVerificationResult
 import com.qrwake.app.domain.model.RingingLockState
 import com.qrwake.app.domain.model.RingingLockedException
 import com.qrwake.app.domain.model.UserAccount
+import com.qrwake.app.domain.security.AndroidKeystoreLocationCipher
+import com.qrwake.app.domain.security.LocationCipher
 import com.qrwake.app.domain.security.PasswordHasher
 import com.qrwake.app.domain.security.QrSecretManager
+import com.qrwake.app.domain.security.inMemoryTestCipher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -45,7 +61,9 @@ class QrWakeRepository(
     private val ringingLockDao: RingingLockDao,
     private val sessionDao: SessionDao,
     private val clock: () -> Long = { System.currentTimeMillis() },
-    private val idGenerator: () -> String = { UUID.randomUUID().toString() }
+    private val idGenerator: () -> String = { UUID.randomUUID().toString() },
+    private val locationCheckStateDao: LocationCheckStateDao = InMemoryLocationCheckStateDao(),
+    private val locationCipher: LocationCipher = inMemoryTestCipher()
 ) : AppRepository {
 
     // Serializes check-then-write mutations, QR key version increments, and ringing-lock transitions.
@@ -107,6 +125,14 @@ class QrWakeRepository(
 
     override suspend fun getRingingLock(): RingingLockState =
         (ringingLockDao.get() ?: RingingLockEntity()).toDomain()
+
+    override fun observeMidnightCheckup(): Flow<MidnightCheckupState> =
+        locationCheckStateDao.observe().map { entity ->
+            (entity ?: LocationCheckStateEntity()).toMidnightCheckupState()
+        }
+
+    override suspend fun getMidnightCheckup(): MidnightCheckupState =
+        (locationCheckStateDao.get() ?: LocationCheckStateEntity()).toMidnightCheckupState()
 
     // ---------------------------------------------------------------------------------------------
     // Account management
@@ -374,13 +400,361 @@ class QrWakeRepository(
         }
 
     // ---------------------------------------------------------------------------------------------
+    // Encrypted home location + scheduled location checks
+    // ---------------------------------------------------------------------------------------------
+
+    override suspend fun setQrHomeLocationForActiveUser(
+        password: String,
+        point: GeoPoint,
+        radiusMeters: Int
+    ): Result<UserAccount> = stateMutex.withLock {
+        if (isRinging()) return@withLock Result.failure(RingingLockedException())
+
+        val activeUser = getActiveUserEntity()
+            ?: return@withLock Result.failure(IllegalStateException("No active account is signed in"))
+
+        if (!PasswordHasher.verifyPassword(password, activeUser.passwordSalt, activeUser.passwordHash)) {
+            return@withLock Result.failure(IllegalArgumentException("Incorrect password"))
+        }
+
+        if (point.isMock) {
+            return@withLock Result.failure(
+                IllegalArgumentException("Mock/spoofed GPS locations are not allowed")
+            )
+        }
+
+        if (!GeofenceEvaluator.isValidCoordinate(point.latitude, point.longitude)) {
+            return@withLock Result.failure(IllegalArgumentException("Invalid home coordinates"))
+        }
+
+        if (radiusMeters !in LocationDefaults.MIN_PROXIMITY_RADIUS_METERS..
+            LocationDefaults.MAX_PROXIMITY_RADIUS_METERS
+        ) {
+            return@withLock Result.failure(
+                IllegalArgumentException(
+                    "Radius must be between ${LocationDefaults.MIN_PROXIMITY_RADIUS_METERS} " +
+                        "and ${LocationDefaults.MAX_PROXIMITY_RADIUS_METERS} meters"
+                )
+            )
+        }
+
+        try {
+            val encrypted = locationCipher.encrypt(activeUser.id, point.latitude, point.longitude)
+            val updated = activeUser.copy(
+                encryptedLocIv = encrypted.ivBase64,
+                encryptedLocCiphertext = encrypted.ciphertextBase64,
+                qrLocationRadiusMeters = radiusMeters,
+                qrLocationUpdatedAt = clock()
+            )
+            userDao.update(updated)
+            Result.success(updated.toDomain())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    override suspend fun updateQrHomeLocationRadiusForActiveUser(
+        password: String,
+        radiusMeters: Int
+    ): Result<UserAccount> = stateMutex.withLock {
+        if (isRinging()) return@withLock Result.failure(RingingLockedException())
+
+        val activeUser = getActiveUserEntity()
+            ?: return@withLock Result.failure(IllegalStateException("No active account is signed in"))
+
+        if (!PasswordHasher.verifyPassword(password, activeUser.passwordSalt, activeUser.passwordHash)) {
+            return@withLock Result.failure(IllegalArgumentException("Incorrect password"))
+        }
+
+        if (!activeUser.hasStoredQrLocation()) {
+            return@withLock Result.failure(IllegalStateException("No QR home location is configured"))
+        }
+
+        if (radiusMeters !in LocationDefaults.MIN_PROXIMITY_RADIUS_METERS..
+            LocationDefaults.MAX_PROXIMITY_RADIUS_METERS
+        ) {
+            return@withLock Result.failure(
+                IllegalArgumentException(
+                    "Radius must be between ${LocationDefaults.MIN_PROXIMITY_RADIUS_METERS} " +
+                        "and ${LocationDefaults.MAX_PROXIMITY_RADIUS_METERS} meters"
+                )
+            )
+        }
+
+        try {
+            val updated = activeUser.copy(qrLocationRadiusMeters = radiusMeters)
+            userDao.update(updated)
+            Result.success(updated.toDomain())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    override suspend fun clearQrHomeLocationForActiveUser(password: String): Result<UserAccount> =
+        stateMutex.withLock {
+            if (isRinging()) return@withLock Result.failure(RingingLockedException())
+
+            val activeUser = getActiveUserEntity()
+                ?: return@withLock Result.failure(IllegalStateException("No active account is signed in"))
+
+            if (!PasswordHasher.verifyPassword(password, activeUser.passwordSalt, activeUser.passwordHash)) {
+                return@withLock Result.failure(IllegalArgumentException("Incorrect password"))
+            }
+
+            try {
+                val updated = activeUser.copy(
+                    encryptedLocIv = null,
+                    encryptedLocCiphertext = null,
+                    qrLocationUpdatedAt = null
+                )
+                userDao.update(updated)
+
+                val checkState = locationCheckStateDao.get()
+                if (checkState != null &&
+                    checkState.pendingMidnightCheckup &&
+                    checkState.pendingUserId == activeUser.id
+                ) {
+                    locationCheckStateDao.upsert(checkState.clearedPending())
+                }
+
+                Result.success(updated.toDomain())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+        }
+
+    override suspend fun evaluateScheduledLocationCheck(
+        kind: LocationCheckKind,
+        currentPoint: GeoPoint,
+        nowMillis: Long
+    ): LocationCheckOutcome = stateMutex.withLock {
+        val todayKey = GeofenceEvaluator.localDateKey(nowMillis)
+        val storedState = locationCheckStateDao.get() ?: LocationCheckStateEntity()
+        var state = storedState
+
+        if (storedState.lastCheckDateKey != todayKey) {
+            state = storedState.copy(
+                singletonId = SINGLETON_ID,
+                lastCheckDateKey = todayKey,
+                checksUsedToday = 0,
+                lastMidnightCheckDateKey = null,
+                lastPreAlarmCheckDateKey = null
+            )
+            locationCheckStateDao.upsert(state)
+        }
+
+        // Strict automatic daily quota: at most 2 checks per local calendar day, and no more
+        // than one check of each kind per day.
+        if (state.checksUsedToday >= LocationDefaults.MAX_AUTOMATIC_CHECKS_PER_DAY ||
+            (kind == LocationCheckKind.MIDNIGHT && state.lastMidnightCheckDateKey == todayKey) ||
+            (kind == LocationCheckKind.PRE_ALARM_10M && state.lastPreAlarmCheckDateKey == todayKey)
+        ) {
+            return@withLock LocationCheckOutcome.DailyQuotaReached
+        }
+
+        val enabledAlarmEntities = alarmDao.getEnabled()
+        val upcomingAlarm = GeofenceEvaluator.findNextUpcomingAlarmForDate(
+            alarms = enabledAlarmEntities.map { it.toDomain() },
+            nowMillis = nowMillis,
+            targetDateKey = todayKey
+        ) ?: return@withLock LocationCheckOutcome.NoUpcomingAlarm
+
+        val owner = userDao.getById(upcomingAlarm.userId)
+        val iv = owner?.encryptedLocIv
+        val ciphertext = owner?.encryptedLocCiphertext
+        if (owner == null || iv.isNullOrBlank() || ciphertext.isNullOrBlank()) {
+            return@withLock LocationCheckOutcome.NotConfigured
+        }
+
+        // Decrypt in RAM only; plaintext coordinates are never persisted, logged, or returned.
+        val homeCoordinates = locationCipher.decrypt(owner.id, iv, ciphertext)
+            ?: return@withLock LocationCheckOutcome.NotConfigured
+
+        val decision = GeofenceEvaluator.evaluateProximity(
+            homeLat = homeCoordinates.first,
+            homeLng = homeCoordinates.second,
+            current = currentPoint,
+            radiusMeters = owner.qrLocationRadiusMeters
+        )
+
+        when (decision) {
+            ProximityDecision.MockRejected -> {
+                locationCheckStateDao.upsert(
+                    state.copy(
+                        lastCheckDateKey = todayKey,
+                        checksUsedToday = state.checksUsedToday + 1
+                    )
+                )
+                LocationCheckOutcome.MockLocationRejected
+            }
+
+            ProximityDecision.LowAccuracyIgnored -> LocationCheckOutcome.LowAccuracyIgnored
+
+            ProximityDecision.AtHome -> {
+                locationCheckStateDao.upsert(
+                    state.copy(
+                        lastCheckDateKey = todayKey,
+                        checksUsedToday = state.checksUsedToday + 1,
+                        lastMidnightCheckDateKey = if (kind == LocationCheckKind.MIDNIGHT) {
+                            todayKey
+                        } else {
+                            state.lastMidnightCheckDateKey
+                        },
+                        lastPreAlarmCheckDateKey = if (kind == LocationCheckKind.PRE_ALARM_10M) {
+                            todayKey
+                        } else {
+                            state.lastPreAlarmCheckDateKey
+                        }
+                    )
+                )
+                LocationCheckOutcome.AtHome
+            }
+
+            is ProximityDecision.AwayFromHome -> {
+                val checkedState = state.copy(
+                    lastCheckDateKey = todayKey,
+                    checksUsedToday = state.checksUsedToday + 1,
+                    lastMidnightCheckDateKey = if (kind == LocationCheckKind.MIDNIGHT) {
+                        todayKey
+                    } else {
+                        state.lastMidnightCheckDateKey
+                    },
+                    lastPreAlarmCheckDateKey = if (kind == LocationCheckKind.PRE_ALARM_10M) {
+                        todayKey
+                    } else {
+                        state.lastPreAlarmCheckDateKey
+                    }
+                )
+
+                when (kind) {
+                    LocationCheckKind.MIDNIGHT -> {
+                        locationCheckStateDao.upsert(
+                            checkedState.copy(
+                                pendingMidnightCheckup = true,
+                                pendingUserId = owner.id,
+                                pendingDateKey = todayKey,
+                                pendingAlarmId = upcomingAlarm.id,
+                                pendingAlarmLabel = upcomingAlarm.label,
+                                pendingAlarmTimeText = upcomingAlarm.formattedTime(),
+                                pendingCreatedAt = nowMillis
+                            )
+                        )
+                        LocationCheckOutcome.AwayTriggeredMidnightCheckup(
+                            alarmId = upcomingAlarm.id,
+                            alarmLabel = upcomingAlarm.label,
+                            alarmTimeText = upcomingAlarm.formattedTime(),
+                            dateKey = todayKey
+                        )
+                    }
+
+                    LocationCheckKind.PRE_ALARM_10M -> {
+                        val alarmEntity = alarmDao.getById(upcomingAlarm.id)
+                        if (alarmEntity != null) {
+                            alarmDao.update(
+                                alarmEntity.copy(
+                                    normalFallbackDateKey = todayKey,
+                                    updatedAt = clock()
+                                )
+                            )
+                        }
+                        val nextState = if (checkedState.pendingMidnightCheckup &&
+                            checkedState.pendingAlarmId == upcomingAlarm.id
+                        ) {
+                            checkedState.clearedPending()
+                        } else {
+                            checkedState
+                        }
+                        locationCheckStateDao.upsert(nextState)
+                        LocationCheckOutcome.AwayTriggeredNormalFallback(
+                            alarmId = upcomingAlarm.id,
+                            alarmLabel = upcomingAlarm.label,
+                            dateKey = todayKey
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    override suspend fun confirmGoingHomeForMidnightCheckup(): Result<Unit> = stateMutex.withLock {
+        if (isRinging()) return@withLock Result.failure(RingingLockedException())
+
+        try {
+            val state = locationCheckStateDao.get()
+            if (state != null) {
+                val cleared = state.clearedPending()
+                if (cleared != state) {
+                    locationCheckStateDao.upsert(cleared)
+                }
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    override suspend fun skipTodayAlarmForMidnightCheckup(): Result<AlarmItem?> = stateMutex.withLock {
+        if (isRinging()) return@withLock Result.failure(RingingLockedException())
+
+        try {
+            val state = locationCheckStateDao.get() ?: return@withLock Result.success(null)
+            if (!state.pendingMidnightCheckup) return@withLock Result.success(null)
+
+            val alarmId = state.pendingAlarmId
+            val pendingDateKey = state.pendingDateKey
+            if (alarmId == null || pendingDateKey == null) {
+                locationCheckStateDao.upsert(state.clearedPending())
+                return@withLock Result.success(null)
+            }
+
+            val alarm = alarmDao.getById(alarmId)
+            if (alarm == null) {
+                locationCheckStateDao.upsert(state.clearedPending())
+                return@withLock Result.success(null)
+            }
+
+            val updated = if (alarm.repeatDaysMask == 0) {
+                // One-shot alarm: disable it and record the skipped date.
+                alarm.copy(
+                    enabled = false,
+                    skipDateKey = pendingDateKey,
+                    updatedAt = clock()
+                )
+            } else {
+                // Repeating alarm: stay enabled, skip ONLY this date's occurrence.
+                alarm.copy(
+                    enabled = true,
+                    skipDateKey = pendingDateKey,
+                    updatedAt = clock()
+                )
+            }
+            alarmDao.update(updated)
+            locationCheckStateDao.upsert(state.clearedPending())
+            Result.success(updated.toDomain())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // Ringing lock + unlock verification
     // ---------------------------------------------------------------------------------------------
 
     override suspend fun enterRingingLock(
         alarmId: Long,
         userId: String,
-        alarmLabel: String
+        alarmLabel: String,
+        isNormalFallback: Boolean
     ): RingingLockState = stateMutex.withLock {
         // Never allow a second alarm or duplicate test ring to displace an active ringing lock.
         val existing = ringingLockDao.get()
@@ -397,10 +771,32 @@ class QrWakeRepository(
             alarmId = alarmId,
             userId = userId,
             alarmLabel = alarmLabel,
-            triggeredAt = clock()
+            triggeredAt = clock(),
+            isNormalFallback = isNormalFallback
         )
         ringingLockDao.upsert(lock)
         lock.toDomain()
+    }
+
+    override suspend fun clearNormalFallbackRingingLock(): Result<Unit> = stateMutex.withLock {
+        val lock = ringingLockDao.get()
+        if (lock == null || !lock.isRinging) {
+            return@withLock Result.failure(IllegalStateException("No active ringing alarm"))
+        }
+        if (!lock.isNormalFallback) {
+            return@withLock Result.failure(
+                RingingLockedException("Normal dismiss is blocked for QR-protected alarms.")
+            )
+        }
+
+        try {
+            clearRingingLockInternal(lock)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
     }
 
     override suspend fun verifyScannedQrForRingingAlarm(rawPayload: String): QrVerificationResult =
@@ -520,11 +916,16 @@ class QrWakeRepository(
         private const val SINGLETON_ID = 1
         private const val REPEAT_MASK = 0x7F
 
-        fun fromDatabase(db: AppDatabase): QrWakeRepository = QrWakeRepository(
+        fun fromDatabase(
+            db: AppDatabase,
+            locationCipher: LocationCipher = AndroidKeystoreLocationCipher.create()
+        ): QrWakeRepository = QrWakeRepository(
             userDao = db.userDao(),
             alarmDao = db.alarmDao(),
             ringingLockDao = db.ringingLockDao(),
-            sessionDao = db.sessionDao()
+            sessionDao = db.sessionDao(),
+            locationCheckStateDao = db.locationCheckStateDao(),
+            locationCipher = locationCipher
         )
     }
 }

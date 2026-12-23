@@ -68,7 +68,8 @@ fun QrManagementScreen(
     onExportPng: (OneTimeQrSecret) -> Unit,
     onExportPdf: (OneTimeQrSecret) -> Unit,
     onShareExport: (ExportResult.Success) -> Unit,
-    onWipeAndCloseSecret: () -> Unit
+    onWipeAndCloseSecret: () -> Unit,
+    locationSection: @Composable () -> Unit = {}
 ) {
     QRWakeTheme {
         var showRevokeConfirm by remember { mutableStateOf(false) }
@@ -286,6 +287,11 @@ fun QrManagementScreen(
                         textAlign = TextAlign.Center
                     )
                 }
+
+                Spacer(Modifier.height(20.dp))
+
+                // Optional on-device QR home location setup card (defaults to no-op for existing callers).
+                locationSection()
             }
         }
 

@@ -18,6 +18,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import com.qrwake.app.domain.model.QrVerificationResult
 import com.qrwake.app.domain.model.RingingLockState
+import com.qrwake.app.ui.ringing.NormalAlarmFallbackScreen
 import com.qrwake.app.ui.ringing.RingingLockScreen
 import com.qrwake.app.ui.shmup.EmergencyShmupScreen
 import com.qrwake.app.ui.theme.QRWakeTheme
@@ -110,7 +111,23 @@ class AlarmRingingActivity : ComponentActivity() {
 
         val activeLock = currentLock ?: RingingLockState(isRinging = true)
 
-        if (showEmergencyShmup && emergencyPasswordVerified) {
+        if (activeLock.isNormalFallback) {
+            NormalAlarmFallbackScreen(
+                alarmLabel = activeLock.alarmLabel?.takeIf { it.isNotBlank() } ?: "QuakeUp Alarm",
+                ringingUsername = ringingUsername,
+                onDismissNormalAlarm = {
+                    scope.launch {
+                        val res = withContext(Dispatchers.IO) {
+                            repo.clearNormalFallbackRingingLock()
+                        }
+                        if (res.isSuccess) {
+                            scheduler.stopRingingService()
+                            finish()
+                        }
+                    }
+                }
+            )
+        } else if (showEmergencyShmup && emergencyPasswordVerified) {
             EmergencyShmupScreen(
                 alarmLabel = activeLock.alarmLabel?.takeIf { it.isNotBlank() } ?: "Alarm Ringing",
                 ringingUsername = ringingUsername,

@@ -28,6 +28,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Alarm
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.RocketLaunch
@@ -61,19 +62,26 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.qrwake.app.alarm.AlarmNotificationHelper
 import com.qrwake.app.alarm.AlarmRingingService
 import com.qrwake.app.domain.model.AlarmItem
 import com.qrwake.app.domain.model.ExportResult
+import com.qrwake.app.domain.model.MidnightCheckupState
 import com.qrwake.app.domain.model.OneTimeQrSecret
 import com.qrwake.app.domain.model.RingingLockState
 import com.qrwake.app.domain.model.UserAccount
 import com.qrwake.app.ui.alarms.AlarmsDashboardScreen
 import com.qrwake.app.ui.auth.AuthScreen
+import com.qrwake.app.ui.location.MidnightCheckupScreen
+import com.qrwake.app.ui.location.QrLocationSetupCard
 import com.qrwake.app.ui.qr.QrManagementScreen
 import com.qrwake.app.ui.shmup.EmergencyShmupScreen
+import com.qrwake.app.ui.theme.Amber
+import com.qrwake.app.ui.theme.AmberContainer
 import com.qrwake.app.ui.theme.CoralOrange
 import com.qrwake.app.ui.theme.ElectricCyan
 import com.qrwake.app.ui.theme.Emerald
+import com.qrwake.app.ui.theme.OnAmberContainer
 import com.qrwake.app.ui.theme.QRWakeTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -89,6 +97,7 @@ class MainActivity : ComponentActivity() {
 
     private var canScheduleExactState by mutableStateOf(true)
     private var openQrTabRequested by mutableStateOf(false)
+    private var openMidnightCheckupRequested by mutableStateOf(false)
 
     // Transient RAM-only secret holder wiped on close, tab leave, alarm trigger, or backgrounding.
     private var pendingOneTimeSecretState by mutableStateOf<OneTimeQrSecret?>(null)
@@ -141,6 +150,7 @@ class MainActivity : ComponentActivity() {
             if (!previouslyExact && nowExact) {
                 val enabledAlarms = withContext(Dispatchers.IO) { app.repository.getEnabledAlarmsForBoot() }
                 app.alarmScheduler.rescheduleAll(enabledAlarms)
+                syncLocationChecksAsync()
             }
         }
     }
@@ -162,6 +172,23 @@ class MainActivity : ComponentActivity() {
         if (intent?.getBooleanExtra(EXTRA_OPEN_QR_TAB, false) == true) {
             openQrTabRequested = true
             intent.removeExtra(EXTRA_OPEN_QR_TAB)
+        }
+        if (intent?.getBooleanExtra(AlarmNotificationHelper.EXTRA_OPEN_MIDNIGHT_CHECKUP, false) == true) {
+            openMidnightCheckupRequested = true
+            intent.removeExtra(AlarmNotificationHelper.EXTRA_OPEN_MIDNIGHT_CHECKUP)
+        }
+    }
+
+    private fun syncLocationChecksAsync() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                val enabledAlarms = app.repository.getEnabledAlarmsForBoot()
+                val hasAnyQrLocation = enabledAlarms
+                    .map { it.userId }
+                    .distinct()
+                    .any { uid -> app.repository.getUserById(uid)?.hasQrLocation == true }
+                app.locationCheckScheduler.syncSchedules(enabledAlarms, hasAnyQrLocation)
+            }
         }
     }
 
@@ -231,6 +258,7 @@ class MainActivity : ComponentActivity() {
         val snackbarHostState = remember { SnackbarHostState() }
 
         val ringingLock by repo.observeRingingLock().collectAsState(initial = RingingLockState())
+        val midnightCheckup by repo.observeMidnightCheckup().collectAsState(initial = MidnightCheckupState())
         val activeUser by repo.observeActiveUser().collectAsState(initial = null)
         val allUsers by repo.observeAllUsers().collectAsState(initial = emptyList())
         val alarms by repo.observeAlarmsForActiveUser().collectAsState(initial = emptyList())
@@ -239,6 +267,17 @@ class MainActivity : ComponentActivity() {
         var authError by remember { mutableStateOf<String?>(null) }
         var authBusy by remember { mutableStateOf(false) }
         var practiceShmupOpen by remember { mutableStateOf(false) }
+        var activeMidnightCheckupSnapshot by remember { mutableStateOf<MidnightCheckupState?>(null) }
+
+        // Open midnight check-up screen automatically when launched from the midnight push notification.
+        LaunchedEffect(openMidnightCheckupRequested, midnightCheckup) {
+            if (openMidnightCheckupRequested) {
+                openMidnightCheckupRequested = false
+                if (midnightCheckup.isPending) {
+                    activeMidnightCheckupSnapshot = midnightCheckup
+                }
+            }
+        }
 
         // If user just completed Emergency Shmup, guide them straight to QR Key tab to print a replacement key.
         LaunchedEffect(openQrTabRequested) {
@@ -253,6 +292,7 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(ringingLock.isRinging, ringingLock.triggeredAt) {
             if (ringingLock.isRinging) {
                 practiceShmupOpen = false
+                activeMidnightCheckupSnapshot = null
                 wipePendingSecret()
                 ensureRingingServiceAndRedirect(ringingLock)
             }
@@ -293,6 +333,39 @@ class MainActivity : ComponentActivity() {
         }
 
         val currentUser = activeUser
+        val checkupSnapshot = activeMidnightCheckupSnapshot
+        if (currentUser != null && checkupSnapshot != null && checkupSnapshot.userId == currentUser.id) {
+            MidnightCheckupScreen(
+                checkup = checkupSnapshot,
+                onConfirmGoingHome = {
+                    val res = withContext(Dispatchers.IO) {
+                        repo.confirmGoingHomeForMidnightCheckup()
+                    }
+                    if (res.isSuccess) {
+                        AlarmNotificationHelper.cancelMidnightCheckupNotification(this@MainActivity)
+                        syncLocationChecksAsync()
+                    }
+                    res
+                },
+                onSkipTodayAlarm = {
+                    val res = withContext(Dispatchers.IO) {
+                        repo.skipTodayAlarmForMidnightCheckup()
+                    }
+                    res.onSuccess { updatedAlarm ->
+                        AlarmNotificationHelper.cancelMidnightCheckupNotification(this@MainActivity)
+                        if (updatedAlarm != null && !updatedAlarm.enabled) {
+                            scheduler.cancel(updatedAlarm.id)
+                        }
+                        syncLocationChecksAsync()
+                    }.map { Unit }
+                },
+                onDismiss = {
+                    activeMidnightCheckupSnapshot = null
+                }
+            )
+            return
+        }
+
         if (currentUser != null && practiceShmupOpen) {
             EmergencyShmupScreen(
                 alarmLabel = "Practice Mode",
@@ -375,93 +448,149 @@ class MainActivity : ComponentActivity() {
             ) {
                 when (selectedTab) {
                     MainTab.ALARMS -> {
-                        AlarmsDashboardScreen(
-                            activeUser = currentUser,
-                            alarms = alarms,
-                            canScheduleExactAlarms = canScheduleExactState,
-                            onRequestExactAlarmPermission = { openExactAlarmSettings() },
-                            onCreateAlarm = { label, hour, minute, repeatMask ->
-                                scope.launch {
-                                    val res = withContext(Dispatchers.IO) {
-                                        repo.createAlarm(label, hour, minute, repeatMask, enabled = true)
-                                    }
-                                    res.onSuccess { created ->
-                                        if (!scheduler.schedule(created)) {
-                                            snackbarHostState.showSnackbar("Alarm saved, but OS scheduling failed — check exact alarm permission.")
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            if (midnightCheckup.isPending && midnightCheckup.userId == currentUser.id) {
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = AmberContainer
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.LocationOn,
+                                            contentDescription = null,
+                                            tint = Amber,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                        Spacer(Modifier.width(10.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Midnight Location Check-Up",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = OnAmberContainer
+                                            )
+                                            Text(
+                                                text = "Going home for your ${midnightCheckup.alarmTimeText ?: "next"} alarm?",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = OnAmberContainer
+                                            )
                                         }
-                                    }.onFailure { err ->
-                                        snackbarHostState.showSnackbar(err.message ?: "Could not create alarm")
+                                        Spacer(Modifier.width(8.dp))
+                                        Button(
+                                            onClick = { activeMidnightCheckupSnapshot = midnightCheckup },
+                                            shape = RoundedCornerShape(12.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = Amber,
+                                                contentColor = Color(0xFF1F1500)
+                                            )
+                                        ) {
+                                            Text("Confirm", fontWeight = FontWeight.Bold)
+                                        }
                                     }
                                 }
-                            },
-                            onUpdateAlarm = { updatedAlarm ->
-                                scope.launch {
-                                    val res = withContext(Dispatchers.IO) {
-                                        repo.updateAlarm(updatedAlarm)
-                                    }
-                                    res.onSuccess { saved ->
-                                        scheduler.cancel(saved.id)
-                                        if (saved.enabled && !scheduler.schedule(saved)) {
-                                            snackbarHostState.showSnackbar("Alarm updated, but OS scheduling failed — check exact alarm permission.")
-                                        }
-                                    }.onFailure { err ->
-                                        snackbarHostState.showSnackbar(err.message ?: "Could not update alarm")
-                                    }
-                                }
-                            },
-                            onToggleAlarm = { alarmId, enabled ->
-                                scope.launch {
-                                    val res = withContext(Dispatchers.IO) {
-                                        repo.setAlarmEnabled(alarmId, enabled)
-                                    }
-                                    res.onSuccess { saved ->
-                                        if (saved.enabled) {
-                                            if (!scheduler.schedule(saved)) {
-                                                snackbarHostState.showSnackbar("Alarm enabled, but OS scheduling failed — check exact alarm permission.")
+                            }
+                            Box(modifier = Modifier.weight(1f)) {
+                                AlarmsDashboardScreen(
+                                    activeUser = currentUser,
+                                    alarms = alarms,
+                                    canScheduleExactAlarms = canScheduleExactState,
+                                    onRequestExactAlarmPermission = { openExactAlarmSettings() },
+                                    onCreateAlarm = { label, hour, minute, repeatMask ->
+                                        scope.launch {
+                                            val res = withContext(Dispatchers.IO) {
+                                                repo.createAlarm(label, hour, minute, repeatMask, enabled = true)
                                             }
-                                        } else {
-                                            scheduler.cancel(saved.id)
+                                            res.onSuccess { created ->
+                                                if (!scheduler.schedule(created)) {
+                                                    snackbarHostState.showSnackbar("Alarm saved, but OS scheduling failed — check exact alarm permission.")
+                                                }
+                                                syncLocationChecksAsync()
+                                            }.onFailure { err ->
+                                                snackbarHostState.showSnackbar(err.message ?: "Could not create alarm")
+                                            }
                                         }
-                                    }.onFailure { err ->
-                                        snackbarHostState.showSnackbar(err.message ?: "Could not toggle alarm")
-                                    }
-                                }
-                            },
-                            onDeleteAlarm = { alarmId ->
-                                scope.launch {
-                                    val res = withContext(Dispatchers.IO) {
-                                        repo.deleteAlarm(alarmId)
-                                    }
-                                    res.onSuccess {
-                                        scheduler.cancel(alarmId)
-                                    }.onFailure { err ->
-                                        snackbarHostState.showSnackbar(err.message ?: "Could not delete alarm")
-                                    }
-                                }
-                            },
-                            onTriggerTestRing = {
-                                if (!currentUser.hasActiveQr) {
-                                    selectedTab = MainTab.QR_KEY
-                                    return@AlarmsDashboardScreen
-                                }
-                                scope.launch {
-                                    val testAlarm = AlarmItem(
-                                        id = -1L,
-                                        userId = currentUser.id,
-                                        label = "Test Alarm",
-                                        hour = 0,
-                                        minute = 0,
-                                        repeatDaysMask = 0,
-                                        enabled = true
-                                    )
-                                    withContext(Dispatchers.IO) {
-                                        repo.enterRingingLock(testAlarm.id, testAlarm.userId, testAlarm.label)
-                                    }
-                                    scheduler.triggerImmediateTestRing(testAlarm)
-                                }
-                            },
-                            onNavigateToQrTab = { selectedTab = MainTab.QR_KEY }
-                        )
+                                    },
+                                    onUpdateAlarm = { updatedAlarm ->
+                                        scope.launch {
+                                            val res = withContext(Dispatchers.IO) {
+                                                repo.updateAlarm(updatedAlarm)
+                                            }
+                                            res.onSuccess { saved ->
+                                                scheduler.cancel(saved.id)
+                                                if (saved.enabled && !scheduler.schedule(saved)) {
+                                                    snackbarHostState.showSnackbar("Alarm updated, but OS scheduling failed — check exact alarm permission.")
+                                                }
+                                                syncLocationChecksAsync()
+                                            }.onFailure { err ->
+                                                snackbarHostState.showSnackbar(err.message ?: "Could not update alarm")
+                                            }
+                                        }
+                                    },
+                                    onToggleAlarm = { alarmId, enabled ->
+                                        scope.launch {
+                                            val res = withContext(Dispatchers.IO) {
+                                                repo.setAlarmEnabled(alarmId, enabled)
+                                            }
+                                            res.onSuccess { saved ->
+                                                if (saved.enabled) {
+                                                    if (!scheduler.schedule(saved)) {
+                                                        snackbarHostState.showSnackbar("Alarm enabled, but OS scheduling failed — check exact alarm permission.")
+                                                    }
+                                                } else {
+                                                    scheduler.cancel(saved.id)
+                                                }
+                                                syncLocationChecksAsync()
+                                            }.onFailure { err ->
+                                                snackbarHostState.showSnackbar(err.message ?: "Could not toggle alarm")
+                                            }
+                                        }
+                                    },
+                                    onDeleteAlarm = { alarmId ->
+                                        scope.launch {
+                                            val res = withContext(Dispatchers.IO) {
+                                                repo.deleteAlarm(alarmId)
+                                            }
+                                            res.onSuccess {
+                                                scheduler.cancel(alarmId)
+                                                syncLocationChecksAsync()
+                                            }.onFailure { err ->
+                                                snackbarHostState.showSnackbar(err.message ?: "Could not delete alarm")
+                                            }
+                                        }
+                                    },
+                                    onTriggerTestRing = {
+                                        if (!currentUser.hasActiveQr) {
+                                            selectedTab = MainTab.QR_KEY
+                                            return@AlarmsDashboardScreen
+                                        }
+                                        scope.launch {
+                                            val testAlarm = AlarmItem(
+                                                id = -1L,
+                                                userId = currentUser.id,
+                                                label = "Test Alarm",
+                                                hour = 0,
+                                                minute = 0,
+                                                repeatDaysMask = 0,
+                                                enabled = true
+                                            )
+                                            withContext(Dispatchers.IO) {
+                                                repo.enterRingingLock(testAlarm.id, testAlarm.userId, testAlarm.label)
+                                            }
+                                            scheduler.triggerImmediateTestRing(testAlarm)
+                                        }
+                                    },
+                                    onNavigateToQrTab = { selectedTab = MainTab.QR_KEY }
+                                )
+                            }
+                        }
                     }
 
                     MainTab.QR_KEY -> {
@@ -560,6 +689,9 @@ class MainActivity : ComponentActivity() {
                             },
                             onWipeAndCloseSecret = {
                                 wipePendingSecret()
+                            },
+                            locationSection = {
+                                QrLocationSetupCard(user = currentUser)
                             }
                         )
                     }
